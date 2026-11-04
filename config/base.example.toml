@@ -59,6 +59,7 @@ auto_channel_number_start = 10
 [web]
 host = "127.0.0.1"
 port = 8765
+check_for_updates = false
 
 [application_layer]
 analyze_breakpoints = true

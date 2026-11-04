@@ -82,10 +82,12 @@ class HolidayRecurringTests(unittest.TestCase):
     def test_one_holiday_series_keeps_seven_regular_slots_and_advances(self):
         self.setup_lineup()
         self.holiday(episodes=30)
-        first, state = self.generate(date(2026, 10, 1))
+        _, planned = self.generate(date(2026, 10, 1))
+        targets = [date.fromisoformat(item['target_date']) for item in planned['holiday_lineups']['halloween']['calendar']['Holiday 0'] if item['target_date']]
+        first, state = self.generate(targets[0])
         self.assertEqual(sum(row['asset_id'] >= 1000 for row in first), 1)
         self.assertEqual(sum(row['asset_id'] < 1000 for row in first), 7)
-        second, state2 = self.generate(date(2026, 10, 2))
+        second, state2 = self.generate(targets[1])
         a = next(row for row in first if row['asset_id'] >= 1000)
         b = next(row for row in second if row['asset_id'] >= 1000)
         self.assertEqual((a['starts_at'][11:], b['starts_at'][11:]), (a['starts_at'][11:], a['starts_at'][11:]))
@@ -134,18 +136,21 @@ class HolidayRecurringTests(unittest.TestCase):
         selected = [next(row['asset_id'] for row in rows if row['asset_id'] >= 1000) for rows in (a,b,c)]
         self.assertEqual(selected, [1000, 1001, 1000])
 
-    def test_waiting_rotates_on_completed_runs(self):
+    def test_channel_wide_calendar_staggers_more_series_than_daily_slots(self):
         self.setup_lineup()
         for index in range(9): self.holiday(index, episodes=1)
-        self.generate(date(2026, 10, 1))
-        first, state = self.generate(date(2026, 10, 16))
-        second, next_state = self.generate(date(2026, 10, 17))
-        first_ids = {row['asset_id'] for row in first}
-        self.assertEqual(len(first_ids), 8)
-        self.assertTrue({row['asset_id'] for row in second} - first_ids)
-        self.assertEqual(sum(len(q) for q in state['holiday_lineups']['halloween']['queues']['daily'].values()), 1)
+        _, state = self.generate(date(2026, 10, 1))
+        calendar = state['holiday_lineups']['halloween']['calendar']
+        targets = sorted({item['target_date'] for entries in calendar.values() for item in entries if item['target_date']})
+        self.assertGreater(len(targets), 1)
+        aired = []
+        for target in targets:
+            rows, _ = self.generate(date.fromisoformat(target))
+            aired.extend(row['asset_id'] for row in rows if row['asset_id'] >= 1000)
+        self.assertEqual(len(aired), 9)
+        self.assertEqual(len(set(aired)), 9)
 
-    def test_decorate_and_nonrecurring_modes_keep_existing_behavior(self):
+    def test_decorate_keeps_programs_and_nonrecurring_uses_regular_fallback_pool(self):
         self.setup_lineup()
         self.holiday()
         self.config.data['seasonal']['holidays']['halloween']['mode'] = 'decorate'
@@ -156,7 +161,8 @@ class HolidayRecurringTests(unittest.TestCase):
         builder.update_schedule_preferences('fox', recurring_enabled=False, unique_weekends=False)
         context = builder.rules.context('fox', datetime(2026, 10, 1, 6, tzinfo=builder.timezone))
         pools = builder._pools_for_context('fox', 'morning', context)
-        self.assertEqual({item.asset_id for item in pools[0]}, set(range(1000,1005)))
+        self.assertTrue(pools[0])
+        self.assertTrue(all(item.asset_id < 1000 for item in pools[0]))
 
     def test_overlapping_holidays_priority_and_long_program_capacity(self):
         self.setup_lineup()
@@ -180,18 +186,19 @@ class HolidayRecurringTests(unittest.TestCase):
             self.assertEqual(sum(row['series_title'] == series for row in rows), 1)
         self.assertEqual(len(state['holiday_lineups']['halloween']['slots']['daily:morning']), 1)
 
-    def test_weekend_patterns_are_independent(self):
+    def test_weekend_patterns_share_a_stable_seasonal_calendar(self):
         self.setup_lineup(unique=True)
         self.holiday(episodes=10)
-        self.generate(date(2026,10,1))
-        rows, state = self.generate(date(2026,10,2))
-        self.assertEqual(sum(row['asset_id'] >= 1000 for row in rows), 1)
-        self.assertEqual(next(row['asset_id'] for row in rows if row['asset_id'] >= 1000), 1000)
-        for target in (date(2026,10,3), date(2026,10,4)):
-            rows, state = self.generate(target)
-            self.assertEqual(sum(row['asset_id'] >= 1000 for row in rows), 0)
-        self.assertEqual(set(state['holiday_lineups']['halloween']['slots']),
-                         {'weekday:morning','weekday:night','saturday:morning','saturday:night','sunday:morning','sunday:night'})
+        _, state = self.generate(date(2026,10,1))
+        calendar = state['holiday_lineups']['halloween']['calendar']['Holiday 0']
+        targets = [item['target_date'] for item in calendar]
+        aired = []
+        for target in targets:
+            rows, state = self.generate(date.fromisoformat(target))
+            aired.extend(row['asset_id'] for row in rows if row['asset_id'] >= 1000)
+        self.assertEqual(aired, list(range(1000,1010)))
+        self.assertEqual(len(set(targets)), 10)
+        self.assertTrue(any(date.fromisoformat(target).weekday() >= 5 for target in targets))
 
     def test_overdue_episodes_without_remaining_dates_defer_without_parse_error(self):
         self.setup_lineup()
@@ -205,7 +212,7 @@ class HolidayRecurringTests(unittest.TestCase):
         self.assertEqual(len(saved['progress']['Holiday 0']['seen_asset_ids']), 2)
         _, next_season = self.generate(date(2027, 10, 1))
         progress = next_season['holiday_lineups']['halloween']['progress']['Holiday 0']
-        self.assertTrue({1000, 1030}.issubset(set(progress['seen_asset_ids'])))
+        self.assertTrue({1000, 1001}.issubset(set(progress['seen_asset_ids'])))
 
     def test_deferred_calendar_entries_with_missing_dates_are_not_due(self):
         self.setup_lineup()
@@ -225,28 +232,28 @@ class HolidayRecurringTests(unittest.TestCase):
                 self.assertIsNone(selected_overlay)
                 self.assertEqual(budget, 30 * 60_000)
 
-    def test_single_episode_targets_the_midpoint_and_uses_regular_fallback(self):
+    def test_single_episode_targets_the_end_and_uses_regular_fallback(self):
         self.setup_lineup()
         self.holiday(episodes=1)
         first, state = self.generate(date(2026, 10, 1))
         target = state['holiday_lineups']['halloween']['calendar']['Holiday 0'][0]
-        self.assertEqual(target['target_date'], '2026-10-16')
+        self.assertEqual(target['target_date'], '2026-10-31')
         self.assertFalse(any(row['asset_id'] >= 1000 for row in first))
         before, _ = self.generate(date(2026, 10, 15))
         self.assertFalse(any(row['asset_id'] >= 1000 for row in before))
-        due, _ = self.generate(date(2026, 10, 16))
+        due, _ = self.generate(date(2026, 10, 31))
         self.assertEqual(sum(row['asset_id'] >= 1000 for row in due), 1)
-        after, _ = self.generate(date(2026, 10, 17))
+        after, _ = self.generate(date(2026, 11, 1))
         self.assertFalse(any(row['asset_id'] >= 1000 for row in after))
 
-    def test_four_episodes_are_evenly_spaced_across_the_holiday(self):
+    def test_four_episodes_build_toward_the_end_with_an_early_presence(self):
         self.setup_lineup()
         self.holiday(episodes=4)
         _, state = self.generate(date(2026, 10, 1))
         calendar = state['holiday_lineups']['halloween']['calendar']['Holiday 0']
         targets = [date.fromisoformat(item['target_date']) for item in calendar]
-        self.assertEqual(targets, [date(2026,10,4), date(2026,10,12),
-                                   date(2026,10,20), date(2026,10,28)])
+        self.assertEqual(targets, [date(2026,10,6), date(2026,10,16),
+                                   date(2026,10,26), date(2026,10,31)])
         selected = []
         for target in targets:
             rows, _ = self.generate(target)
@@ -259,7 +266,7 @@ class HolidayRecurringTests(unittest.TestCase):
         self.holiday(episodes=1, series='Regular 0')
         _, before = self.generate(date(2026, 10, 1))
         base_progress = before['progress']['Regular 0'].copy()
-        due, after = self.generate(date(2026, 10, 16))
+        due, after = self.generate(date(2026, 10, 31))
         holiday = next(row for row in due if row['asset_id'] >= 1000)
         self.assertEqual(holiday['series_title'], 'Regular 0')
         self.assertEqual(holiday['daypart'], 'morning')
@@ -269,7 +276,7 @@ class HolidayRecurringTests(unittest.TestCase):
         self.setup_lineup()
         self.holiday(episodes=1, scope='night', series='Regular 0')
         self.generate(date(2026, 10, 1))
-        rows, state = self.generate(date(2026, 10, 16))
+        rows, state = self.generate(date(2026, 10, 31))
         regular = [row for row in rows if row['asset_id'] < 1000 and row['series_title'] == 'Regular 0']
         holiday = [row for row in rows if row['asset_id'] >= 1000 and row['series_title'] == 'Regular 0']
         self.assertTrue(regular)
@@ -287,7 +294,7 @@ class HolidayRecurringTests(unittest.TestCase):
         )
         self.connection.commit()
         self.generate(date(2026,10,1))
-        rows, state = self.generate(date(2026,10,16))
+        rows, state = self.generate(date(2026,10,31))
         holiday = [row for row in rows if row['asset_id'] == 1000]
         regular = [row for row in rows if row['asset_id'] < 1000 and row['series_title'] == 'Regular 0']
         self.assertTrue(holiday)
@@ -308,7 +315,7 @@ class HolidayRecurringTests(unittest.TestCase):
         self.assertIn(1000, {row['asset_id'] for row in rows1})
         self.assertIn(1001, {row['asset_id'] for row in rows2})
 
-    def test_new_holiday_episode_is_spread_over_remaining_dates_without_moving_existing_target(self):
+    def test_new_later_episode_defers_when_preserved_final_target_leaves_no_ordered_date(self):
         self.setup_lineup()
         self.holiday(episodes=1)
         _, initial = self.generate(date(2026, 10, 1))
@@ -318,7 +325,7 @@ class HolidayRecurringTests(unittest.TestCase):
         calendar = updated['holiday_lineups']['halloween']['calendar']['Holiday 0']
         by_asset = {item['asset_id']: item['target_date'] for item in calendar}
         self.assertEqual(by_asset[1000], original)
-        self.assertGreaterEqual(by_asset[1100], '2026-10-10')
+        self.assertEqual(by_asset[1100], '')
         self.assertNotEqual(by_asset[1000], by_asset[1100])
 
     def test_library_addition_removal_and_unplaceable_media(self):
@@ -420,10 +427,10 @@ class HolidayRecurringTests(unittest.TestCase):
         DatabaseHousekeepingService(self.connection,self.config)._checkpoint_schedule_history('2026-10-17')
         self.connection.execute("DELETE FROM schedule_generations WHERE schedule_date < '2026-10-17'")
         self.connection.commit()
-        rows,state=self.generate(date(2026,10,22))
+        rows,state=self.generate(target_dates[3])
         self.assertTrue(any(row['asset_id'] >= 1000 for row in rows))
         with patch('retrotv.scheduling.datetime',wraps=datetime) as clock:
-            clock.now.return_value=datetime(2026,10,22,12)
+            clock.now.return_value=datetime.combine(target_dates[3],datetime.min.time())
             response=ScheduleBuilder(self.connection,self.config).recurring_lineup('fox')
         self.assertEqual(response['normal_resumes_on'],'2026-11-01')
         self.assertEqual(response['holidays'][0]['slug'],'halloween')
@@ -525,18 +532,17 @@ class HolidayRecurringTests(unittest.TestCase):
     def test_weekend_setting_changes_keep_seasonal_progress(self):
         self.setup_lineup()
         self.holiday(episodes=10)
-        self.generate(date(2026,10,1))
-        self.generate(date(2026,10,2))
-        ScheduleBuilder(self.connection,self.config).update_schedule_preferences(
-            'fox',recurring_enabled=True,unique_weekends=True)
-        rows,state=self.generate(date(2026,10,3))
-        self.assertFalse(any(row['asset_id'] >= 1000 for row in rows))
-        self.assertNotIn('daily:morning',state['holiday_lineups']['halloween']['slots'])
-        ScheduleBuilder(self.connection,self.config).update_schedule_preferences(
-            'fox',recurring_enabled=True,unique_weekends=False)
-        rows,state=self.generate(date(2026,10,4))
-        self.assertFalse(any(row['asset_id'] >= 1000 for row in rows))
-        self.assertNotIn('weekday:morning',state['holiday_lineups']['halloween']['slots'])
+        _, initial = self.generate(date(2026,10,1))
+        targets = {item['asset_id']: item['target_date'] for item in initial['holiday_lineups']['halloween']['calendar']['Holiday 0']}
+        for unique, day in ((True, date(2026,10,2)), (False, date(2026,10,3))):
+            ScheduleBuilder(self.connection,self.config).update_schedule_preferences(
+                'fox',recurring_enabled=True,unique_weekends=unique)
+            _, state = self.generate(day)
+            saved = state['holiday_lineups']['halloween']
+            seen = set(saved['progress']['Holiday 0']['seen_asset_ids'])
+            self.assertEqual({item['asset_id']: item['target_date'] for item in saved['calendar']['Holiday 0']
+                              if item['asset_id'] not in seen},
+                             {asset: target for asset,target in targets.items() if asset not in seen})
 
 
 class HolidayAllocatorTests(unittest.TestCase):

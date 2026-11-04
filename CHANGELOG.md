@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+## 0.9.59 — 2026-11-04
+
+- Add optional Dashboard alerts for new Windows portable releases on GitHub.
+
+## 0.9.58 — 2026-11-03
+
+- Build holiday programming toward the configured season end on recurring,
+  random, and Content Only channels. Plan the entire inclusive season using
+  approximately 20% / 30% / 50% of program minutes across its three thirds,
+  preserving an early presence when content permits and leaning later for
+  sparse collections. Keep regular fallback, distinct short-program packages,
+  separate progress, fixed-event priority, and annual continuation/reset.
+- Persist seasonal buildup calendars for all ordinary scheduled modes, expose
+  planned airtime and missing regular fallback in the Library, and reconcile
+  future plans without disturbing locked schedules or today's active schedule.
+
+- Fix short-program packages shrinking to one video after the eligible pool
+  has played that day. When the scheduler permits a repeated first program,
+  allow companion episodes from the same series too, without duplicating a
+  file inside a package or relaxing seasonal pacing restrictions.
+
+- Never save Audio Off as a series preference. Ignore legacy Audio Off choices
+  and retain valid audio-track selections through temporary deselection;
+  continue remembering Subtitle Off normally.
+
+- Restore bringing the Windows TV player to the foreground with keyboard focus
+  on startup, including IPTV. Keep later channel/program changes from stealing
+  focus, and preserve the existing foreground-on-start setting.
+
 ## 0.9.57 — 2026-10-25
 
 - Fix weekly specials restarting a series on recurring channels. Keep episode

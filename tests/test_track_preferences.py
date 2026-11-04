@@ -40,6 +40,13 @@ class TrackMatchingTests(unittest.TestCase):
         self.assertEqual(match_choice([], "sub", {"mode": "off"}), "no")
         self.assertIsNone(describe_choice([], "sub", None))
 
+    def test_audio_off_is_neither_described_nor_restored_but_subtitles_can_be_off(self):
+        tracks = [audio(1), subtitle(2)]
+        self.assertIsNone(describe_choice(tracks, "audio", None))
+        self.assertIsNone(match_choice(tracks, "audio", {"mode": "off"}))
+        self.assertEqual(describe_choice(tracks, "sub", None), {"mode": "off"})
+        self.assertEqual(match_choice(tracks, "sub", {"mode": "off"}), "no")
+
 
 class TrackPlaybackTests(unittest.TestCase):
     def setUp(self):
@@ -178,6 +185,62 @@ class TrackPlaybackTests(unittest.TestCase):
         self.change("aid", 1)
         self.player.poll_action()
         self.assertEqual(self.player._preferences().get("Gundam Wing")["audio"]["language"], "ja")
+
+    def test_audio_deselection_preserves_selected_track_through_polls_and_stop(self):
+        self.player.load(self.target())
+        self.change("aid", 2)
+        self.player.poll_action()
+        expected = self.player._preferences().get("Gundam Wing")["audio"]
+        self.change("aid", None)
+        self.player.poll_action()
+        self.assertEqual(self.player._preferences().get("Gundam Wing")["audio"], expected)
+        self.player.process = Mock()
+        self.player.process.poll.return_value = None
+        self.player.stop()
+        restarted = self.make_player()
+        restarted.load(self.target("two.mkv"))
+        self.assertEqual(restarted.test_values["aid"], 7)
+
+    def test_audio_deselection_without_saved_choice_does_not_silence_next_episode(self):
+        self.player.load(self.target())
+        self.change("aid", None)
+        self.change("sid", None)
+        self.player.poll_action()
+        saved = self.player._preferences().get("Gundam Wing")
+        self.assertNotIn("audio", saved)
+        self.assertEqual(saved["sub"], {"mode": "off"})
+        self.player.load(self.target("two.mkv"))
+        self.assertEqual(self.player.test_values["aid"], 7)
+        self.assertIsNone(self.player.test_values["sid"])
+
+    def test_legacy_audio_off_is_ignored_and_cleaned_on_next_save(self):
+        path = self.root / "state/series-track-preferences.json"
+        path.parent.mkdir()
+        path.write_text(json.dumps({"version": 1, "series": {
+            "Gundam Wing": {"audio": {"mode": "off"}, "sub": {"mode": "off"}},
+            "Other Show": {"audio": {"mode": "off"}, "subtitle_visible": False},
+        }}), encoding="utf-8")
+        self.player.load(self.target())
+        self.assertEqual(self.player.test_values["aid"], 1)
+        self.assertIsNone(self.player.test_values["sid"])
+        self.change("aid", 2)
+        self.player.poll_action()
+        stored = json.loads(path.read_text(encoding="utf-8"))["series"]
+        self.assertEqual(stored["Gundam Wing"]["audio"]["language"], "en")
+        self.assertEqual(stored["Gundam Wing"]["sub"], {"mode": "off"})
+        self.assertEqual(stored["Other Show"], {"subtitle_visible": False})
+
+    def test_direct_preference_updates_cannot_store_audio_off_or_replace_valid_track(self):
+        path = self.root / "state/series-track-preferences.json"
+        preferences = SeriesTrackPreferences(path)
+        choice = describe_choice([audio(1), audio(2, "eng")], "audio", 2)
+        preferences.update("Gundam Wing", {"audio": choice})
+        preferences.update("Gundam Wing", {"audio": {"mode": "off"}, "sub": {"mode": "off"}})
+        preferences.update("Other Show", {"audio": {"mode": "off"}})
+        reloaded = SeriesTrackPreferences(path)
+        self.assertEqual(reloaded.get("Gundam Wing"), {"audio": choice, "sub": {"mode": "off"}})
+        self.assertNotIn("audio", reloaded.get("Other Show"))
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["series"], reloaded.series)
 
     def test_invalid_state_or_save_failure_cannot_stop_playback(self):
         path = self.root / "state/series-track-preferences.json"

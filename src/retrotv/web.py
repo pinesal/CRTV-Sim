@@ -52,6 +52,7 @@ from retrotv.graphics import AUDIO_EXTENSIONS, GRAPHIC_EXTENSIONS, GraphicsServi
 from retrotv.graphics_lab import GraphicsLab
 from retrotv.internet_media import InternetMediaService, PreparationService
 from retrotv.inventory_cache import InventoryCache
+from retrotv.release_updates import ReleaseUpdateCheck
 from retrotv.restore_point import RestorePointService
 from retrotv.ai_announcements import (
     AnnouncementProfileService,
@@ -115,6 +116,14 @@ DASHBOARD_HTML = """<!doctype html>
     <nav><a href="/guide">Live Guide</a><a href="/library">Library &amp; Schedules</a><a href="/internet-media">Internet Media</a><a href="/settings">Settings</a></nav>
   </header>
   <main>
+    <section id="release-alert" class="panel" role="status" hidden style="margin-bottom:20px">
+      <h2>CRTV Sim update available</h2>
+      <p id="release-versions"></p>
+      <div class="controls">
+        <a id="release-link" target="_blank" rel="noopener noreferrer">Release notes and download</a>
+        <button id="release-dismiss">Dismiss this version</button>
+      </div>
+    </section>
     <section id="weather-setup-required" class="panel" role="alert" hidden style="margin-bottom:20px;border-color:var(--warn)">
       <h2>Finish RetroWeather setup</h2>
       <p id="weather-setup-message">Choose your location, then fetch weather and create the channel. Weather stays out of channel navigation until its first playable video is ready.</p>
@@ -295,6 +304,27 @@ DASHBOARD_HTML = """<!doctype html>
       if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
       return data;
     }
+    const releaseDismissalKey = "crtv-sim.dismissed-release";
+    let dismissedRelease;
+    try { dismissedRelease = localStorage.getItem(releaseDismissalKey); } catch {}
+    let displayedRelease;
+    async function refreshReleaseAlert() {
+      try {
+        const {installed_version, update} = await request("/api/release-update", {cache:"no-store"});
+        const show = update && update.version !== dismissedRelease;
+        if (show) {
+          displayedRelease = update.version;
+          $("release-versions").textContent = `Installed ${installed_version} · Available ${update.version}`;
+          $("release-link").href = update.release_url;
+        }
+        $("release-alert").hidden = !show;
+      } catch {}
+    }
+    $("release-dismiss").onclick = () => {
+      dismissedRelease = displayedRelease;
+      try { localStorage.setItem(releaseDismissalKey, dismissedRelease); } catch {}
+      $("release-alert").hidden = true;
+    };
     async function command(action, extra={}) {
       try {
         const data = await request(`/api/runtime/${action}`, {
@@ -622,6 +652,8 @@ DASHBOARD_HTML = """<!doctype html>
       if (event.key === "Enter") $("tune-number").click();
     };
     refresh(); dashboardRefreshTimer = setInterval(refresh, 2000);
+    refreshReleaseAlert();
+    setInterval(() => { if (!document.hidden && !safeShutdownRequested) refreshReleaseAlert(); }, 300000);
   </script>
 </body>
 </html>
@@ -1298,7 +1330,7 @@ INDEX_HTML = """<!doctype html>
             </div>
           </fieldset>
           <section id="recurring-lineup-overview" class="schedule-lineup-overview" hidden>
-            <h3>Recurring lineup and waiting list</h3>
+            <h3>Lineup, holiday calendar and waiting list</h3>
             <p class="schedule-help">Series advance when their scheduled episodes air, whether watched or not. Fixed weekly specials keep their reserved windows.</p>
             <div id="recurring-lineup-patterns"></div>
             <div id="recurring-lineup-waiting"></div>
@@ -3273,14 +3305,9 @@ INDEX_HTML = """<!doctype html>
       const panel = $("recurring-lineup-overview");
       const patterns = $("recurring-lineup-patterns");
       const waiting = $("recurring-lineup-waiting");
-      if (!$('schedule-recurring').checked) {
-        panel.hidden = true;
-        patterns.replaceChildren(); waiting.replaceChildren();
-        return;
-      }
       try {
         const data = await api(`/api/schedule/lineup?channel=${encodeURIComponent($('schedule-channel').value)}`);
-        panel.hidden = !data.enabled;
+        panel.hidden = !data.enabled && !(data.holidays || []).length;
         patterns.replaceChildren(); waiting.replaceChildren();
         const patternNames = {weekday:"Weekdays",daily:"Every day",saturday:"Saturday",sunday:"Sunday"};
         const appendPatterns = (values, prefix = "") => {
@@ -3310,6 +3337,17 @@ INDEX_HTML = """<!doctype html>
           patterns.append(message);
           for (const holiday of data.holidays) {
             appendPatterns(holiday.patterns, `${holiday.slug} — `);
+            if (holiday.pacing) {
+              const row = document.createElement('p');
+              row.textContent = `${holiday.slug}: ${holiday.pacing.start} through ${holiday.pacing.end} inclusive. Holiday buildup targets 20% / 30% / 50% of program time across the three thirds. Planned minutes: ${holiday.pacing.planned_minutes_by_third.join(' / ')}. Regular programming fills other dates; blocked content may be deferred.`;
+              patterns.append(row);
+              if (holiday.pacing.missing_regular_dayparts?.length) {
+                const warning = document.createElement('p');
+                warning.className = 'warn';
+                warning.textContent = `No regular fallback programming in: ${holiday.pacing.missing_regular_dayparts.join(', ')}. Holiday episodes will not repeat to fill the gaps.`;
+                patterns.append(warning);
+              }
+            }
             if (holiday.upcoming_airings?.length) {
               const row = document.createElement('p');
               row.textContent = `Upcoming seasonal airings: ${holiday.upcoming_airings.map(item =>
@@ -4210,7 +4248,7 @@ SETTINGS_HTML = """<!doctype html>
 
     <details class="panel wide">
       <summary>Holiday programming</summary>
-      <p class="muted">On recurring channels, Boost and Replace give holiday episodes, shorts, and movies priority in a temporary recurring lineup. Each holiday series gets one placement per folder scope; regular shows fill remaining slots. Decorate leaves programming alone. Non-recurring channels retain weighted Boost and pool Replace behavior. Commercials, promos, and bumpers keep their existing holiday rules.</p>
+      <p class="muted">On ordinary scheduled channels, Boost and Replace pace holiday episodes, shorts, and movies across the full configured season, building toward its inclusive end date. The first, middle, and final thirds target about 20%, 30%, and 50% of holiday program minutes; very small collections lean later. Regular programming fills other dates. This also applies to random and Content Only channels; Content Only keeps uninterrupted playback. Decorate, weekly-special holiday variants, commercials, promos, and bumpers keep their existing rules.</p>
       <div class="table-wrap"><table><thead><tr><th>Holiday</th><th>Start</th><th>End</th><th>Mode</th><th>Priority</th><th>Max/break</th><th>Cooldown sec</th><th>Weights C/B/P/E/M</th><th>Shared movie channels</th><th></th></tr></thead><tbody id="holiday-rows"></tbody></table></div>
       <div class="section-actions"><button id="add-holiday">Add holiday</button></div>
     </details>
@@ -5026,6 +5064,7 @@ def make_handler(config: AppConfig, runtime=None) -> type[BaseHTTPRequestHandler
             return _media_inventory(connection)
 
     inventory_cache = InventoryCache(database_path, build_inventory)
+    release_update = ReleaseUpdateCheck()
     workshop = ActBreakWorkshop(config, stop_event=runtime.stop_event if runtime is not None else None)
     if runtime is not None:
         runtime.act_break_workshop = workshop
@@ -5185,6 +5224,11 @@ def make_handler(config: AppConfig, runtime=None) -> type[BaseHTTPRequestHandler
                 return
             if parsed.path == "/":
                 self._html(DASHBOARD_HTML if runtime is not None else INDEX_HTML)
+                return
+            if parsed.path == "/api/release-update":
+                enabled = config.data.get("web", {}).get("check_for_updates", False)
+                stopping = runtime is not None and runtime.stop_event.is_set()
+                self._json(release_update.status() if enabled and not stopping else {"update": None})
                 return
             if parsed.path == "/library":
                 self._html(INDEX_HTML)

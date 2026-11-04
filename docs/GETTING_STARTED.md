@@ -19,8 +19,8 @@ and review screens let you make the call when an automatic correction is unsure.
 
 ## 1. Install and open CRTV Sim
 
-**Download only `CRTV-Sim-0.9.55-Windows.zip` from
-[the current release](https://github.com/pinesal/CRTV-Sim/releases/tag/v0.9.55)
+**Download only `CRTV-Sim-0.9.59-Windows.zip` from
+[the current release](https://github.com/pinesal/CRTV-Sim/releases/tag/v0.9.59)
 to use the program.** Third-party sources, build inputs, checksums and GitHub's
 automatic source-code archives are optional and are not needed to install or run
 CRTV Sim. Checksums let you verify a download if you choose.
@@ -42,6 +42,12 @@ choices affect media files, so leave a feature off if you do not want CRTV Sim t
 make that kind of change. Smaller videos are not enlarged by video normalization.
 You can set up Weather and AI services later; neither is required for regular TV
 channels.
+
+For new version notices, turn on **Settings → System → Show release alerts**.
+While the Dashboard is in use, CRTV Sim checks public GitHub releases about once
+a day. A newer Windows portable release appears at the top of the Dashboard
+with a link to its notes and download. You can dismiss that version in your
+browser. Download and install updates yourself.
 
 ## Use an existing series folder instead
 
@@ -331,6 +337,58 @@ keeps its regular show times, enable **Recurring schedule** for that channel in
 **Library & Schedules**. Otherwise, the scheduler can create a different lineup
 when schedules are refreshed. Fixed weekly specials keep their reserved times.
 
+Short programs can be grouped with more episodes from the same series to reach
+the configured content target (20 minutes by default) within a half-hour package.
+When the eligible pool has been exhausted and the scheduler allows another pass,
+the whole package can use repeated episodes, with each file appearing at most
+once in that package. A small library or a next episode that cannot fit can
+still leave room for commercials and filler. Holiday pacing keeps its separate
+seasonal restrictions.
+
+### Holiday buildup
+
+For ordinary scheduled channels, holiday **Boost** and **Replace** plan episodes,
+shorts, and movies across the full configured holiday period. This applies to
+recurring, random, and Content Only channels. The first, middle, and final thirds
+target approximately **20% / 30% / 50% of holiday program minutes**, giving the
+season an early presence and a gradual buildup toward its inclusive end date.
+For example, December 1–25 peaks near December 25; February 7–14 ends on
+February 14. An end date of December 31 would instead target December 31.
+
+The balance is channel-wide, rather than requiring every show to appear in
+every part of the season. With just one eligible program package, the target
+is the last compatible date. Two packages lean toward the end of the middle
+third and the final date. Short episodes may share one package. Packages are
+not repeated just to fill the season, and a series gets at most one holiday
+placement per date. Limited capacity or indivisible long programs can make the
+percentages approximate; a dense series may need to air throughout the period.
+
+Regular programming fills dates without a due holiday program, including on
+random channels using Replace. Content Only keeps real-duration playback with
+no added ads or screens. Supply regular fallback media for the applicable
+dayparts: Standard uses its normal continuity handling when nothing can air;
+Content Only reports missing eligible programming. The holiday calendar shows
+the full seasonal range, planned minutes by third, upcoming dates, and deferrals
+in **Library & Schedules**, even though detailed Guide schedules cover only the
+normal rolling horizon.
+
+The seasonal calendar is saved through restarts and housekeeping. Routine
+refreshes preserve target dates; additions use remaining capacity without
+shuffling existing targets. A new later episode may need to wait until next
+year if preserving episode order leaves no date after an established final
+airing. Fixed specials, live IPTV windows, and complete blocks retain priority.
+Blocked programs move to the next compatible opening inside the season; they
+do not spill past its end. Unfinished runs continue next year, and completed
+runs can restart then.
+
+Upgrades and changes to holiday dates update eligible future schedules through
+readiness, preserving locked schedules, history, and today's existing active
+schedule. Decorate, holiday commercials, promos, bumpers, graphics, complete-block
+selection, and holiday variants inside weekly specials retain their policies.
+At Your Pace is unchanged.
+
+### Weekly programming blocks
+
 Each special also has its own **Schedule** choice under **Settings → Weekly
 programming blocks**. **Recurring lineup** keeps established show slots within
 the special; **Random shows** varies show placement. Both advance episodes in
@@ -367,6 +425,10 @@ breaks, channel changes, and restarts, and shares it across channels showing the
 same series name. If a later episode lacks the chosen track, that episode uses
 its default without changing your saved preference. Tagged tracks are matched by
 language and title; untagged tracks use their order within the file.
+Audio Off is never saved as a series preference, and older saved Audio Off
+choices are ignored. Temporary audio-track deselection cannot replace your
+saved track choice. Subtitles can still be remembered as Off; use the player's
+normal mute control when you want to silence playback.
 
 Weather is optional. If you enable it during setup, finish the location setup
 and create the first weather video before tuning to that channel. Other channels

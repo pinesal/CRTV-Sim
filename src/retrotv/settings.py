@@ -67,6 +67,8 @@ SETTING_FIELDS = (
     _field("library.long_commercial_minutes", "Commercial review threshold (minutes)", "Media review", min=0.5, max=60, step=0.1),
     _field("web.host", "Dashboard host", "System", "text", restart=True),
     _field("web.port", "Dashboard port", "System", min=1, max=65535, restart=True),
+    _field("web.check_for_updates", "Show release alerts", "System", "boolean",
+           help="Check GitHub once a day while the Dashboard is in use. Updates are installed manually."),
     _field("player.backend", "Player backend", "Playback", "select", options=["auto", "mpv", "ffplay"]),
     _field("player.mpv", "mpv executable", "Playback", "path", restart=True),
     _field("player.fullscreen", "Start full screen", "Playback", "boolean"),

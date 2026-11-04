@@ -46,7 +46,9 @@ def describe_choice(tracks: list[dict], kind: str, selected_id) -> dict | None:
         # An episode with no such streams is not a request to disable them.
         return None
     if selected_id is None:
-        return {"mode": "off"}
+        # A transient deselection must never silence future episodes.
+        # Subtitle Off remains an intentional, supported preference.
+        return {"mode": "off"} if kind == "sub" else None
     selected = next((track for track in eligible if track.get("id") == selected_id), None)
     if selected is None:
         return None
@@ -61,7 +63,7 @@ def describe_choice(tracks: list[dict], kind: str, selected_id) -> dict | None:
 def match_choice(tracks: list[dict], kind: str, preference: dict):
     """Return a matching ID, 'no', or None to keep this file's default."""
     if preference.get("mode") == "off":
-        return "no"
+        return "no" if kind == "sub" else None
     if preference.get("mode") != "track":
         return None
     eligible = [track for track in tracks if track.get("type") == kind]
@@ -96,6 +98,14 @@ def match_choice(tracks: list[dict], kind: str, preference: dict):
     return candidates[ordinal].get("id")
 
 
+def _without_audio_off(value: dict) -> dict:
+    result = value.copy()
+    audio = result.get("audio")
+    if isinstance(audio, dict) and audio.get("mode") == "off":
+        del result["audio"]
+    return result
+
+
 class SeriesTrackPreferences:
     """Remember exact series names across channels without touching media files."""
 
@@ -108,7 +118,12 @@ class SeriesTrackPreferences:
         if (not isinstance(payload, dict) or payload.get("version") != 1
                 or not isinstance(payload.get("series"), dict)):
             raise ValueError("Invalid series track preferences")
-        self.series = payload["series"]
+        # Ignore legacy Audio Off choices on read. The next ordinary save also
+        # removes them from disk, without requiring a version migration.
+        self.series = {
+            name: _without_audio_off(value) if isinstance(value, dict) else value
+            for name, value in payload["series"].items()
+        }
 
     def get(self, series: str) -> dict:
         value = self.series.get(series, {})
@@ -116,6 +131,8 @@ class SeriesTrackPreferences:
 
     def update(self, series: str, changes: dict) -> None:
         value = self.get(series)
-        value.update(changes)
+        # Reject Audio Off even for direct callers; retain a previous valid
+        # track choice when a temporary deselection is reported.
+        value.update(_without_audio_off(changes))
         self.series[series] = value
         atomic_json(self.path, {"version": 1, "series": self.series})

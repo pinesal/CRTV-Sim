@@ -45,6 +45,23 @@ def _focus_windows_process_window(process_id: int) -> bool:
         kernel32 = ctypes.windll.kernel32
         found: list[int] = []
         callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        # ctypes defaults to C int arguments/results. HWNDs are pointer-sized;
+        # truncating them on 64-bit Windows can silently defeat activation.
+        signatures = (
+            (user32.EnumWindows, (callback_type, wintypes.LPARAM), wintypes.BOOL),
+            (user32.GetWindowThreadProcessId, (wintypes.HWND, ctypes.POINTER(wintypes.DWORD)), wintypes.DWORD),
+            (user32.IsWindowVisible, (wintypes.HWND,), wintypes.BOOL),
+            (user32.GetWindow, (wintypes.HWND, wintypes.UINT), wintypes.HWND),
+            (user32.GetForegroundWindow, (), wintypes.HWND),
+            (kernel32.GetCurrentThreadId, (), wintypes.DWORD),
+            (user32.AttachThreadInput, (wintypes.DWORD, wintypes.DWORD, wintypes.BOOL), wintypes.BOOL),
+            (user32.ShowWindow, (wintypes.HWND, ctypes.c_int), wintypes.BOOL),
+            (user32.BringWindowToTop, (wintypes.HWND,), wintypes.BOOL),
+            (user32.SetForegroundWindow, (wintypes.HWND,), wintypes.BOOL),
+        )
+        for function, arguments, result in signatures:
+            function.argtypes = arguments
+            function.restype = result
 
         @callback_type
         def collect(hwnd, _lparam):
@@ -868,6 +885,7 @@ class MpvIpcPlayer(Player):
     def start(self) -> None:
         if self.process and self.process.poll() is None:
             return
+        self._has_loaded_media = False
         platform_name = str(
             self.config.data.get("platform", {}).get("name", "windows")
         )
@@ -1081,7 +1099,6 @@ class MpvIpcPlayer(Player):
         self._clear_live_cover()
         if self._live_cover_service is not None:
             self._live_cover_service.cancel()
-        focus_after_initial_load = self.foreground_on_start and not self._has_loaded_media
         self.file_loaded.clear()
         self.file_completed.clear()
         options = {
@@ -1118,6 +1135,16 @@ class MpvIpcPlayer(Player):
                 f"{abs(float(reported) - target.media_offset_seconds):.2f}s"
             )
         self._command(["set_property", "pause", False])
+        self._focus_after_initial_load()
+
+    def _focus_after_initial_load(self) -> None:
+        # Focus once per player process, after its window has been created.
+        # Channel changes and subsequent programs must not steal focus again.
+        if self._has_loaded_media:
+            return
+        self._has_loaded_media = True
+        if self.foreground_on_start and self.process is not None:
+            _focus_windows_process_window(self.process.pid)
 
     def begin_live(self, target):
         from retrotv.iptv import stream_url
@@ -1144,6 +1171,7 @@ class MpvIpcPlayer(Player):
                    **{k:('yes' if v else 'no') if isinstance(v,bool) else str(v)
                       for k,v in self._track_defaults.items()}}
         self._command(['loadfile',url,'replace',-1,options],timeout=2)
+        self._focus_after_initial_load()
 
     def live_ready(self):
         ready = self.file_loaded.is_set() and not self.live_failed.is_set()
@@ -1222,9 +1250,6 @@ class MpvIpcPlayer(Player):
 
     def live_broken(self):
         return self.live_failed.is_set() or not self.is_running()
-        if focus_after_initial_load and self.process is not None:
-            _focus_windows_process_window(self.process.pid)
-        self._has_loaded_media = True
 
     def set_live_filter(self, video_filter):
         self._command(['set_property','vf',video_filter or ''])

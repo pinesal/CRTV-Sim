@@ -1487,6 +1487,73 @@ class SchedulingTests(unittest.TestCase):
             first_package_programs[1]["sequence_group"],
         )
 
+    def test_music_video_packages_continue_pairing_after_daily_pool_exhaustion(self):
+        for asset_id in range(1, 7):
+            self.add_asset(asset_id, media_type="episode", daypart="all-day",
+                           duration=240, series="Music Videos")
+        builder = ScheduleBuilder(self.connection, self.config)
+        result = builder.generate_day("fox", date(2026, 11, 1))
+        rows = builder.entries(result.generation_id)
+        programs = [row for row in rows if row["is_program"]]
+        for hour in (15, 18):
+            with self.subTest(hour=hour):
+                start = f"2026-11-01T{hour:02d}:00:00"
+                end = f"2026-11-01T{hour:02d}:30:00"
+                package = [row for row in programs if start <= row["starts_at"] < end]
+                previous_ids = {row["asset_id"] for row in programs if row["starts_at"] < start}
+                self.assertEqual(previous_ids, set(range(1, 7)))
+                self.assertEqual(len(package), 5)
+                self.assertEqual(len({row["asset_id"] for row in package}), 5)
+                self.assertEqual(sum(row["media_end_ms"] - row["media_start_ms"] for row in package), 20 * 60_000)
+                ids = [row["asset_id"] for row in package]
+                self.assertEqual(ids, [((ids[0] - 1 + offset) % 6) + 1 for offset in range(5)])
+                self.assertTrue(all(row["ends_at"] < end for row in package))
+
+    def test_repeated_package_does_not_duplicate_files_or_pull_another_series(self):
+        builder = ScheduleBuilder(self.connection, self.config)
+        videos = [Candidate(i, f"Video {i}", "Music Videos", "episode", 180_000,
+                            f"fox/all-day/episodes/Music Videos/{i}.mp4") for i in (1, 2)]
+        other = Candidate(3, "Other", "Other Series", "episode", 180_000, "other.mp4")
+        used = {1, 2, 3}
+        pointers = {"Music Videos": 1}
+        package = builder._same_series_package(
+            videos[0], {"Music Videos": videos, "Other Series": [other]},
+            pointers, used, 30 * 60_000, allow_repeats=True)
+        self.assertEqual([item.asset_id for item in package], [1, 2])
+        self.assertEqual(pointers["Music Videos"], 0)
+        self.assertEqual(used, {1, 2, 3})
+
+    def test_pairing_keeps_used_exclusions_until_primary_repetition_is_allowed(self):
+        builder = ScheduleBuilder(self.connection, self.config)
+        videos = [Candidate(i, f"Video {i}", "Music Videos", "episode", 240_000,
+                            f"fox/all-day/episodes/Music Videos/{i}.mp4") for i in (1, 2, 3)]
+        groups = {"Music Videos": videos}
+        package = builder._same_series_package(videos[0], groups, {"Music Videos": 1},
+                                               {1, 2}, 30 * 60_000)
+        self.assertEqual([item.asset_id for item in package], [1, 3])
+        # Hard exclusions (including paced seasonal progress) remain in force
+        # even if every file in this particular series has been used.
+        package = builder._same_series_package(videos[0], groups, {"Music Videos": 1},
+                                               {1, 2, 3}, 30 * 60_000)
+        self.assertEqual([item.asset_id for item in package], [1])
+
+    def test_repeated_pairing_keeps_slot_limits_order_and_disabled_setting(self):
+        builder = ScheduleBuilder(self.connection, self.config)
+        videos = [Candidate(i, f"Video {i}", "Ordered", "episode", duration,
+                            f"fox/all-day/episodes/Ordered/{i}.mp4")
+                  for i, duration in ((1, 18 * 60_000), (2, 13 * 60_000), (3, 60_000))]
+        groups = {"Ordered": videos}
+        for remaining_ms, enabled in ((30 * 60_000, True), (29 * 60_000, True),
+                                      (30 * 60_000, False)):
+            with self.subTest(remaining_ms=remaining_ms, enabled=enabled):
+                builder.same_series_pairing = enabled
+                pointers = {"Ordered": 1}
+                package = builder._same_series_package(videos[0], groups, pointers,
+                                                       {1, 2, 3}, remaining_ms,
+                                                       allow_repeats=True)
+                self.assertEqual([item.asset_id for item in package], [1])
+                self.assertEqual(pointers["Ordered"], 1)
+
     def test_paired_episode_boundary_replaces_internal_midroll(self):
         self.add_asset(
             1, media_type="episode", daypart="all-day",
@@ -1980,7 +2047,7 @@ class SchedulingTests(unittest.TestCase):
             collection_slug="halloween",
         )
         builder = ScheduleBuilder(self.connection, self.config)
-        result = builder.generate_day("fox", date(2026, 10, 10))
+        result = builder.generate_day("fox", date(2026, 10, 31))
         programs = builder.entries(result.generation_id, programs_only=True)
         holiday = next(row for row in programs if row["asset_id"] == 100)
         explanation = holiday["explanation_json"]
@@ -2027,8 +2094,8 @@ class SchedulingTests(unittest.TestCase):
             collection_slug="christmas",
         )
         builder = ScheduleBuilder(self.connection, self.config)
-        fox = builder.generate_day("fox", date(2026, 12, 10))
-        nick = builder.generate_day("nickelodeon", date(2026, 12, 10))
+        fox = builder.generate_day("fox", date(2026, 12, 31))
+        nick = builder.generate_day("nickelodeon", date(2026, 12, 31))
         self.assertIn(
             100,
             {row["asset_id"] for row in builder.entries(fox.generation_id, programs_only=True)},
