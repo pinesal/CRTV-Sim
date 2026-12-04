@@ -302,7 +302,7 @@ class ActBreakWorkshopTests(unittest.TestCase):
         self.assertFalse(old.exists());self.assertTrue((active/'clip.mp4').exists())
         self.assertTrue(unrelated.is_file());self.assertEqual(summary.errors,[])
 
-    def test_manual_frame_choice_changes_schedule_fingerprint_and_preserves_other_overrides(self):
+    def test_manual_frame_choice_preserves_schedule_fingerprint_and_other_overrides(self):
         self.connection.execute('UPDATE asset_media_info SET duration_seconds=2640')
         self.connection.commit()
         analyzer = BreakpointAnalyzer(self.connection,self.config)
@@ -311,7 +311,7 @@ class ActBreakWorkshopTests(unittest.TestCase):
             before = ScheduleBuilder(self.connection,self.config)._configuration_fingerprint('fox')
             analyzer.set_manual(1,1400000,2)
             after = ScheduleBuilder(self.connection,self.config)._configuration_fingerprint('fox')
-            self.assertNotEqual(before,after)
+            self.assertEqual(before,after, 'Act-break edits must not reroll the channel lineup')
             self.assertEqual(analyzer.selected_offsets(1)[:2],[600000,1400000])
             analyzer.analyze_asset(1)
             self.assertEqual(analyzer.selected_offsets(1)[:2],[600000,1400000])

@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import unittest
 from collections import Counter
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
 import test_scheduling as fixture
@@ -175,18 +175,22 @@ class HolidayModesTests(unittest.TestCase):
             ids=[row["asset_id"] for row in rows if row["is_program"] and row["asset_id"]>=100]
             self.assertEqual(ids,package_ids(item))
 
-    def test_random_calendar_survives_housekeeping_and_failed_generation(self):
-        self.setup_holiday()
+    @patch('retrotv.holiday_network.datetime', wraps=datetime)
+    def test_random_calendar_survives_housekeeping_and_failed_generation(self, clock):
+        builder=self.setup_holiday()
+        clock.now.return_value=datetime(2026,12,1,tzinfo=builder.timezone)
         _,state,_=self.generate(date(2026,12,1))
         calendar=state["holiday_lineups"]["christmas"]["calendar"]
+        first=calendar["Holiday"][0]
+        due=date.fromisoformat(first["target_date"])
         DatabaseHousekeepingService(self.connection,self.config)._checkpoint_schedule_history("2026-12-02")
         self.connection.execute("DELETE FROM schedule_generations WHERE schedule_date='2026-12-01'")
         self.connection.commit()
         with patch.object(ScheduleBuilder,"_validate_items",return_value=["Test rejection"]):
-            rejected=ScheduleBuilder(self.connection,self.config).generate_day("fox",date(2026,12,5))
+            rejected=ScheduleBuilder(self.connection,self.config).generate_day("fox",due)
         self.assertEqual(rejected.validation_status,"invalid")
-        _,state,rows=self.generate(date(2026,12,5))
-        self.assertEqual({row["asset_id"] for row in rows if row["is_program"] and row["asset_id"]>=100},{100})
+        _,state,rows=self.generate(due)
+        self.assertEqual({row["asset_id"] for row in rows if row["is_program"] and row["asset_id"]>=100},set(package_ids(first)))
         self.assertEqual([item["target_date"] for item in state["holiday_lineups"]["christmas"]["calendar"]["Holiday"]],
                          [item["target_date"] for item in calendar["Holiday"] ])
 
