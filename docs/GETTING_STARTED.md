@@ -87,6 +87,31 @@ integration is planned separately; its existing Internet Media behavior is
 unchanged. The Windows account running CRTV Sim must be able to access the path,
 even if you open the Dashboard remotely. No Plex server or connector is required.
 
+## Import videos without dates
+
+On **Internet Media**, choose **Undated** under **Ordering**. Pick a scheduled
+channel, daypart, and media type. Enter a series name for episodes. Paste an
+Internet Archive item or direct video URL, choose **Preview catalog**, check
+the videos you want, and select **Add selected videos**.
+
+Each source prepares one video at a time. **Queue order** controls which video
+downloads next, with lower numbers first. The channel’s regular scheduler
+chooses when it airs. For example, a movie assigned to HBO’s `all-day` scope
+downloads into `Media/HBO/all-day/movies/` and waits for the library scan and
+any applicable normalization or review. After its first complete scheduled
+airing, the source moves on to the next video. The movie stays in the pool
+for reruns even if nobody was watching during the airing.
+
+If an item blocks the queue, check its status under **Sources and progress**.
+Use **Exclude** to move on, or **Disable** to stop preparing that source’s
+videos. Finished files stay in the library. To switch an existing dated
+source to this workflow, add the same URL as a new Undated source, select the
+titles again, and disable the old source.
+
+After a source shows **Disabled**, choose **Remove source** to clear its
+catalog and saved progress from Internet Media. The channel and downloaded
+files stay on disk.
+
 ## Use a live IPTV feed instead
 
 In **Internet Media → IPTV Live Feeds**, enter a direct HTTP/HTTPS HLS or
@@ -195,6 +220,9 @@ tab, then use the manual timestamp controls to choose a better break. Some
 source formats may need an external video player rather than browser playback.
 No source file is split or edited by choosing a breakpoint.
 
+New automatic results and manual break edits apply when schedules are next
+generated. Existing schedules keep their saved shows, times, and cuts.
+
 Choose **Open workshop** on an Act Breaks entry to work inside the panel. Only
 one workshop is open at a time. Select the break to adjust, scrub the full-program
 or loaded-preview timeline, use the five-second jumps, or enter a timestamp and
@@ -225,10 +253,11 @@ managed or external source files. If that video changes during review, reopen
 the workshop before saving. Inactive workshop previews expire through temporary
 file cleanup; open workshops retain their previews while connected.
 
-Act-break selection follows this order: a strong natural cue (fade/black or a
-supported scene transition), a **Still-card cue**, a **Quiet-pause fallback**, a
-**Scene-transition fallback**, then the generic midpoint. Manual choices always
-win. Still-card detection looks for a near-still image held for 2–15 seconds,
+Act-break selection gives manual choices first priority. Automatic choices favor
+fades to black with silence, then other qualifying fades to black, then supported
+scene transitions. The remaining options are a **Still-card cue**, a
+**Quiet-pause fallback**, a **Scene-transition fallback**, and the generic
+midpoint. Still-card detection looks for a near-still image held for 2–15 seconds,
 bounded by scene changes; music can continue throughout. Adjacent qualifying
 cards use the transition between them, while a continuous hold uses its midpoint.
 This is a visual heuristic, not recognition of the words on a title card:
@@ -293,11 +322,11 @@ is a general station graphic used to cover a gap. Add station graphics through
 **Library & Schedules** if you prefer to upload or generate them in the Dashboard.
 
 In **Channel Graphics**, **Include station name and logo in AI artwork** is on
-by default. Uncheck it to request an unbranded background without automatically
-including the station name in the AI prompt. The image still goes to the
-selected channel, daypart, and holiday folder. Your art-direction text is sent
-as written, so leave station names out of that text too when you want a generic
-background. Generation progress and provider errors appear beside these controls.
+by default. Uncheck it to omit automatic station branding. For interstitials,
+you can ask for generic lettering such as “News Station” in the art direction.
+CRTV Sim sends that text as written and saves the image to the selected channel,
+daypart, and holiday folder. Generation progress and provider errors appear
+beside these controls.
 
 After copying artwork directly into a graphics folder, use **Refresh channel
 graphics** to index it. Real user or AI artwork takes priority over applicable
@@ -372,6 +401,18 @@ the full seasonal range, planned minutes by third, upcoming dates, and deferrals
 in **Library & Schedules**, even though detailed Guide schedules cover only the
 normal rolling horizon.
 
+Channels now get independent, coordinated holiday calendars for the whole
+season. Their program order, dates, dayparts, and compatible start times vary
+automatically. Shared movies, episodes, and shorts are spread across channels
+to avoid showing the same video at the same time, then to avoid repeating it
+across channels on the same date. Shadows count as their underlying video;
+different episodes remain different programs. Commercial time counts toward
+the reserved package. Fixed weekly specials keep their placements.
+
+These variety rules are preferences: a narrow daypart or a short holiday period
+can force an overlap. The seasonal calendar reports unavoidable shared-program
+overlaps and its active plan revision. No new scheduling controls are needed.
+
 The seasonal calendar is saved through restarts and housekeeping. Routine
 refreshes preserve target dates; additions use remaining capacity without
 shuffling existing targets. A new later episode may need to wait until next
@@ -381,9 +422,16 @@ Blocked programs move to the next compatible opening inside the season; they
 do not spill past its end. Unfinished runs continue next year, and completed
 runs can restart then.
 
-Upgrades and changes to holiday dates update eligible future schedules through
-readiness, preserving locked schedules, history, and today's existing active
-schedule. Decorate, holiday commercials, promos, bumpers, graphics, complete-block
+This holiday-calendar upgrade resets the affected current season's holiday
+completion and episode progress once; holiday programs that already aired may
+air again. Regular-series and weekly-special progress stays intact. While TV is
+stopped, readiness replaces unlocked schedules from today forward in date order.
+Today's elapsed timeline is retained through the current complete program
+package, including its commercials. Starting TV defers remaining activation.
+Later refreshes retain valid assignments and progress rather than restarting
+the season. Locked schedules and historical dates stay intact.
+
+Decorate, holiday commercials, promos, bumpers, graphics, complete-block
 selection, and holiday variants inside weekly specials retain their policies.
 At Your Pace is unchanged.
 

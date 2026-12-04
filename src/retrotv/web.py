@@ -45,6 +45,7 @@ from retrotv.db import connect_database, utc_now
 from retrotv.duplicates import DuplicateService
 from retrotv.normalization import Crop, MODES, NormalizationService
 from retrotv.playback import PlaybackError
+from retrotv.process_control import ProcessCancelled
 from retrotv.promotion import PromotionService
 from retrotv.scheduling import ScheduleBuilder
 from retrotv.settings import SettingsService
@@ -102,6 +103,29 @@ DASHBOARD_HTML = """<!doctype html>
     button.primary { background:#174b38; border-color:#348965; }
     button.danger { border-color:#784046; }
     select,input { min-width:150px; }
+    #tv-controls { align-self:start; }
+    #channel-select { flex:1; min-width:0; }
+    .tv-remote { margin:16px 0; padding:14px; border:1px solid var(--line);
+      border-radius:10px; background:#121923; }
+    .remote-heading { display:flex; justify-content:space-between; align-items:center;
+      gap:8px; margin-bottom:12px; }
+    .remote-heading h3 { margin:0; font-size:15px; }
+    .remote-display { display:flex; gap:7px; align-items:center; }
+    #channel-number { width:5.5ch; min-width:0; padding:4px 7px; color:var(--accent);
+      font:600 17px/1.3 ui-monospace,Consolas,monospace; text-align:center; }
+    .remote-buttons { display:grid; grid-template-columns:1fr 1.15fr; gap:12px; }
+    .remote-bank,.remote-keypad { display:grid; gap:6px; }
+    .remote-bank { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .remote-keypad { grid-template-columns:repeat(3,minmax(0,1fr)); }
+    .remote-buttons button { min-height:40px; padding:5px 2px; font-size:13px;
+      font-weight:600; white-space:nowrap; }
+    .remote-keypad [data-remote-digit] { font-size:16px; }
+    .remote-mute { grid-column:1 / -1; }
+    .remote-buttons button:disabled { opacity:.48; cursor:default; }
+    .tv-shortcuts { margin:12px 0 9px; }
+    @media (max-width:390px) {
+      .remote-buttons { grid-template-columns:1fr; }
+    }
     dl { display:grid; grid-template-columns:max-content 1fr; gap:7px 14px; margin-bottom:0; }
     dt { color:var(--muted); } dd { margin:0; overflow-wrap:anywhere; }
     .message { min-height:24px; margin:12px 0 0; color:var(--muted); }
@@ -140,27 +164,59 @@ DASHBOARD_HTML = """<!doctype html>
       <div class="card"><div class="label">Maintenance</div><div id="maintenance-state" class="value">—</div></div>
     </section>
     <section class="grid">
-      <div class="panel">
+      <div class="panel" id="tv-controls">
         <h2>Television controls</h2>
         <div class="controls">
           <select id="channel-select" aria-label="Channel"></select>
-          <button id="start" class="primary">Start TV</button>
           <button id="tune">Tune</button>
-          <button id="guide">Guide</button>
+        </div>
+        <section class="tv-remote" aria-labelledby="tv-remote-title">
+          <div class="remote-heading">
+            <h3 id="tv-remote-title">TV remote</h3>
+            <label class="remote-display">
+              <span class="label">CH</span>
+              <input id="channel-number" aria-label="Channel number" inputmode="numeric"
+                maxlength="3" autocomplete="off" placeholder="---">
+            </label>
+          </div>
+          <div class="remote-buttons">
+            <div class="remote-bank" role="group" aria-label="Channel and volume controls">
+              <button data-remote-action="channel-up" aria-label="Channel up">CH ▲</button>
+              <button data-remote-action="channel-down" aria-label="Channel down">CH ▼</button>
+              <button data-remote-action="last-channel" aria-label="Previous channel" disabled>Last</button>
+              <button id="guide" data-remote-action="guide">Guide</button>
+              <button data-remote-action="volume-down" data-remote-audio aria-label="Volume down" disabled>VOL −</button>
+              <button data-remote-action="volume-up" data-remote-audio aria-label="Volume up" disabled>VOL +</button>
+              <button data-remote-action="mute" data-remote-audio class="remote-mute" disabled>Mute</button>
+            </div>
+            <div class="remote-keypad" role="group" aria-label="Channel number keypad">
+              <button data-remote-digit="1">1</button>
+              <button data-remote-digit="2">2</button>
+              <button data-remote-digit="3">3</button>
+              <button data-remote-digit="4">4</button>
+              <button data-remote-digit="5">5</button>
+              <button data-remote-digit="6">6</button>
+              <button data-remote-digit="7">7</button>
+              <button data-remote-digit="8">8</button>
+              <button data-remote-digit="9">9</button>
+              <button id="clear-channel-number">Clear</button>
+              <button data-remote-digit="0">0</button>
+              <button id="tune-number" class="primary" aria-label="Enter channel number">Enter</button>
+            </div>
+          </div>
+        </section>
+        <div class="controls">
+          <button id="start" class="primary">Start TV</button>
           <button id="stop" class="danger">Stop TV</button>
           <button id="exit" class="danger">Shut down safely</button>
         </div>
-        <div class="controls" style="margin-top:10px">
-          <input id="channel-number" inputmode="numeric" placeholder="Channel number">
-          <button id="tune-number">Enter channel</button>
-        </div>
-        <p class="keys">While mpv has focus: type a channel number and Enter.
+        <p class="keys tv-shortcuts">While mpv has focus: type a channel number and Enter.
           G opens the Guide, ↑/↓ changes channels, L returns to the last channel,
           R retunes, and Q stops television playback.</p>
         <p class="keys"><strong>External drive:</strong> use <em>Shut down safely</em>
           and wait for the green confirmation before turning off the computer or
           using Windows Eject/Safely Remove Hardware.</p>
-        <p id="message" class="message"></p>
+        <p id="message" class="message" role="status"></p>
       </div>
       <div class="panel">
         <h2>Automatic maintenance</h2>
@@ -326,6 +382,7 @@ DASHBOARD_HTML = """<!doctype html>
       $("release-alert").hidden = true;
     };
     async function command(action, extra={}) {
+      if (safeShutdownRequested) return false;
       try {
         const data = await request(`/api/runtime/${action}`, {
           method:"POST", headers:{"Content-Type":"application/json"},
@@ -333,8 +390,10 @@ DASHBOARD_HTML = """<!doctype html>
         });
         $("message").textContent = data.message || "Command accepted.";
         await refresh();
+        return true;
       } catch (error) {
         if (!safeShutdownRequested) $("message").textContent = error.message;
+        return false;
       }
     }
 
@@ -359,6 +418,11 @@ DASHBOARD_HTML = """<!doctype html>
           data.tv_state === "error" ? "bad" : "warn"}`;
         const selected = data.channels.find(item => item.slug === data.requested_channel);
         $("channel").textContent = selected ? channelLabel(selected) : "—";
+        document.querySelector('[data-remote-action="last-channel"]').disabled =
+          !data.channels.some(item => item.slug === data.previous_channel);
+        document.querySelectorAll("[data-remote-audio]").forEach(button => {
+          button.disabled = !data.remote_audio_available;
+        });
         $("now").textContent = data.now_playing?.title || "—";
         playingAssetId = data.now_playing?.asset_id || null;
         const review = data.normalization_review || {};
@@ -542,7 +606,9 @@ DASHBOARD_HTML = """<!doctype html>
       }
     };
     $("tune").onclick = () => command("tune", {channel:$("channel-select").value});
-    $("guide").onclick = () => command("tune", {channel:"__guide__"});
+    document.querySelectorAll("[data-remote-action]").forEach(button => {
+      button.onclick = () => command("remote", {action:button.dataset.remoteAction});
+    });
     $("stop").onclick = () => command("stop");
     $("exit").onclick = async () => {
       if (!confirm(
@@ -647,9 +713,32 @@ DASHBOARD_HTML = """<!doctype html>
       )) return;
       command("audio-normalization");
     };
-    $("tune-number").onclick = () => command("tune", {channel:$("channel-number").value});
-    $("channel-number").onkeydown = event => {
+    const remoteNumber = $("channel-number");
+    document.querySelectorAll("[data-remote-digit]").forEach(button => {
+      button.onclick = () => {
+        if (remoteNumber.value.length < 3) remoteNumber.value += button.dataset.remoteDigit;
+      };
+    });
+    $("clear-channel-number").onclick = () => { remoteNumber.value = ""; };
+    remoteNumber.oninput = () => { remoteNumber.value = remoteNumber.value.replace(/[^0-9]/g, ""); };
+    $("tune-number").onclick = async () => {
+      const number = remoteNumber.value;
+      if (!number) {
+        $("message").textContent = "Enter a channel number.";
+        return;
+      }
+      $("tune-number").disabled = true;
+      try {
+        if (await command("tune", {channel:number}) && remoteNumber.value === number) {
+          remoteNumber.value = "";
+        }
+      } finally {
+        $("tune-number").disabled = false;
+      }
+    };
+    remoteNumber.onkeydown = event => {
       if (event.key === "Enter") $("tune-number").click();
+      if (event.key === "Escape") $("clear-channel-number").click();
     };
     refresh(); dashboardRefreshTimer = setInterval(refresh, 2000);
     refreshReleaseAlert();
@@ -1443,7 +1532,7 @@ INDEX_HTML = """<!doctype html>
           <label><input id="graphic-include-station-name" type="checkbox" checked> Include station name and logo in AI artwork</label>
           <button id="generate-graphic" data-graphic-generation>Generate and use AI graphic</button>
         </section>
-        <p class="muted">Uncheck to request an unbranded background without automatically sending the station name. The image still belongs to the selected channel. Your art-direction text is always sent as written.</p>
+        <p class="muted">Uncheck to omit automatic station branding. For interstitials, you can ask for generic lettering in the art direction. Your art-direction text is sent as written, and the image belongs to the selected channel.</p>
         <div id="graphic-generation-status" class="notice" role="status" aria-live="polite"></div>
         <h3>Graphics To Do <span id="graphics-todo-count" class="pill">0</span></h3>
         <p class="muted">Generated placeholders that do not yet have a replacement in the same channel, weekly special, daypart, holiday, and purpose. AI graphics are installed immediately and can be regenerated, replaced, or deleted here.</p>
@@ -3340,7 +3429,13 @@ INDEX_HTML = """<!doctype html>
             if (holiday.pacing) {
               const row = document.createElement('p');
               row.textContent = `${holiday.slug}: ${holiday.pacing.start} through ${holiday.pacing.end} inclusive. Holiday buildup targets 20% / 30% / 50% of program time across the three thirds. Planned minutes: ${holiday.pacing.planned_minutes_by_third.join(' / ')}. Regular programming fills other dates; blocked content may be deferred.`;
+              if (holiday.plan_revision) row.textContent += ` Coordinated channel calendar revision ${holiday.plan_revision}.`;
               patterns.append(row);
+              for (const overlap of holiday.shared_overlaps || []) {
+                const warning = document.createElement("p");
+                warning.textContent = `${overlap.target_date}: ${overlap.series} overlaps ${overlap.channel}. ${overlap.reason}.`;
+                patterns.append(warning);
+              }
               if (holiday.pacing.missing_regular_dayparts?.length) {
                 const warning = document.createElement('p');
                 warning.className = 'warn';
@@ -3351,7 +3446,7 @@ INDEX_HTML = """<!doctype html>
             if (holiday.upcoming_airings?.length) {
               const row = document.createElement('p');
               row.textContent = `Upcoming seasonal airings: ${holiday.upcoming_airings.map(item =>
-                `${item.target_date} ${item.daypart} — ${item.series}`
+                `${item.target_date} ${item.daypart}${Number.isFinite(item.slot) ? ' ' + String(Math.floor(item.slot / 60)).padStart(2, '0') + ':' + String(item.slot % 60).padStart(2, '0') : ''} — ${item.series}`
               ).join(' · ')}`;
               patterns.append(row);
             }
@@ -4115,15 +4210,23 @@ INTERNET_MEDIA_HTML = """<!doctype html>
 <label>Storage<select id="channel-storage"><option value="save_space">Save Space</option><option value="keep">Keep Episodes</option></select></label>
 <label>Episodes ahead<input id="prepare-ahead" type="number" min="0" max="20" value="1"></label><label>Same-date show order<input id="same-date-order" placeholder="Raw, Nitro, Thunder"></label>
 <div class="wide actions"><button class="primary" id="save-channel">Create or update channel</button></div></div><div id="channel-message" class="message"></div></section>
-<section class="panel"><h2>Add a source</h2><div class="form"><label>Channel<select id="source-channel"></select></label><label>Show name<input id="show-title" placeholder="WWF Raw"></label><label>Daypart<select id="daypart"><option>all-day</option><option>morning</option><option>afternoon</option><option>evening</option><option>night</option></select></label><label class="wide">Internet Archive item or direct video URL<input id="source-url" type="url" placeholder="https://archive.org/details/WAR-1998"></label><div class="wide actions"><button id="preview" class="primary">Preview catalog</button><button id="add-source" disabled>Add selected episodes</button></div></div><div id="source-message" class="message"></div></section></div>
+<section class="panel"><h2>Add a source</h2><div class="form">
+<label>Ordering<select id="source-ordering"><option value="chronological">Chronological episodes</option><option value="undated">Undated</option></select></label>
+<label id="media-type-label" style="display:none">Media type<select id="source-media-type"></select></label>
+<label>Channel<select id="source-channel"></select></label>
+<label><span id="show-title-label">Show name</span><input id="show-title" placeholder="WWF Raw"></label>
+<label>Daypart<select id="daypart"></select></label>
+<label class="wide">Internet Archive item or direct video URL<input id="source-url" type="url" placeholder="https://archive.org/details/WAR-1998"></label>
+<p id="undated-help" class="wide" hidden>Each source prepares one selected video at a time. Queue order controls downloads. Your channel schedule controls when the videos air.</p>
+<div class="wide actions"><button id="preview" class="primary">Preview catalog</button><button id="add-source" disabled>Add selected videos</button></div></div><div id="source-message" class="message"></div></section></div>
 <section class="panel"><h2>Change watching position</h2><p>A new Watch at Your Pace channel will not prepare or play episodes until you choose where to begin.</p><div class="form"><label>Watch at Your Pace channel<select id="position-channel"></select></label><label>Start on or after<input id="position-date" type="date"></label><label>Initial timestamp (seconds)<input id="position-seconds" type="number" min="0" step="1" value="0"></label><div class="actions"><button id="start-beginning">Start at first episode</button><button id="start-date" class="primary">Set date position</button></div></div><div id="position-message" class="message"></div></section>
 <section class="panel"><h2>Delete a channel</h2><p>This removes the channel's database records, Internet Media source files, and unfinished downloads. Finished media and backups stay on disk. A later scan will recreate the channel when its media folder remains.</p><div class="form"><label>Channel<select id="delete-channel"></select></label><div class="actions"><button id="preview-delete" class="danger">Review deletion</button></div></div><div id="delete-message" class="message"></div></section>
 <dialog id="delete-dialog"><h2>Delete <span id="delete-name"></span>?</h2><p id="delete-summary"></p><p class="warn">This deletes the channel's database setup and source definitions. Finished media remains and can recreate the channel during scanning.</p><label><input id="delete-ack" type="checkbox"> I understand preserved media can make the scanner recreate this channel.</label><label>Type <strong id="delete-required"></strong><input id="delete-confirmation" autocomplete="off"></label><div class="actions"><button id="cancel-delete">Cancel</button><button id="confirm-delete" class="danger">Queue channel deletion</button></div></dialog>
-<section id="preview-panel" class="panel" hidden><h2>Catalog preview</h2><div class="actions"><label>From date<input id="preview-from" type="date"></label><label>Through date<input id="preview-through" type="date"></label><button id="select-ready">Select dated episodes in range</button><button id="clear-selection">Clear</button></div><div class="scroll"><table><thead><tr><th>Import</th><th>Date</th><th>Episode</th><th>Duration</th><th>Size</th><th>Status</th></tr></thead><tbody id="preview-rows"></tbody></table></div></section>
+<section id="preview-panel" class="panel" hidden><h2>Catalog preview</h2><div class="actions"><label id="preview-from-label">From date<input id="preview-from" type="date"></label><label id="preview-through-label">Through date<input id="preview-through" type="date"></label><button id="select-ready">Select dated episodes in range</button><button id="clear-selection">Clear</button></div><div class="scroll"><table><thead><tr><th>Import</th><th id="preview-date">Date</th><th>Title</th><th>Duration</th><th>Size</th><th>Status</th></tr></thead><tbody id="preview-rows"></tbody></table></div></section>
 <section class="panel"><h2>Chronological playlists</h2><div id="playlists"></div></section>
-<section class="panel"><h2>Sources and progress</h2><p id="cache"></p><div id="restore"></div><div id="sources"></div><div id="overview-message" class="message"></div></section>
+<section class="panel"><h2>Sources and progress</h2><p id="cache"></p><div id="restore"></div><div id="source-action-message" role="status"></div><div id="sources"></div><div id="overview-message" class="message"></div></section>
 <script>
-const $=id=>document.getElementById(id);let state=null,preview=null,deletePreview=null,selectedSourceChannel='',selectedPositionChannel='',selectedDeleteChannel='';
+const $=id=>document.getElementById(id);let state=null,preview=null,previewRequest=0,deletePreview=null,selectedSourceChannel='',selectedPositionChannel='',selectedDeleteChannel='';
 const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(url,options={}){const response=await fetch(url,options);let data={};try{data=await response.json()}catch{}if(!response.ok)throw new Error(data.error||`${response.status} ${response.statusText}`);return data}
 const post=(url,value)=>api(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(value)});
@@ -4132,19 +4235,245 @@ const duration=n=>n?`${Math.floor(n/3600)}:${String(Math.floor(n%3600/60)).padSt
 function restoreSelectedOption(id,value){const select=$(id);if(value&&[...select.options].some(option=>option.value===value))select.value=value}
 function captureScrollState(){return{x:window.scrollX,y:window.scrollY,lists:[...document.querySelectorAll('.scroll')].map(element=>({left:element.scrollLeft,top:element.scrollTop}))}}
 function restoreScrollState(snapshot){[...document.querySelectorAll('.scroll')].forEach((element,index)=>{const saved=snapshot.lists[index];if(saved){element.scrollLeft=saved.left;element.scrollTop=saved.top}});window.scrollTo(snapshot.x,snapshot.y)}
-function renderPreview(){const episodes=preview?.episodes||[];$('preview-panel').hidden=false;$('preview-rows').innerHTML=episodes.map((e,i)=>`<tr><td><input class="pick" data-key="${esc(e.stable_key)}" type="checkbox" ${e.metadata_status==='ready'?'checked':''}></td><td>${esc(e.episode_date||'Needs review')}</td><td>${esc(e.display_title)}</td><td>${duration(e.duration_seconds)}</td><td>${humanBytes(e.size_bytes)}</td><td class="${e.metadata_status==='review'?'warn':''}">${esc(e.metadata_status)}</td></tr>`).join('');$('add-source').disabled=false}
-function render(){const channels=state.channels||[];$('source-channel').innerHTML=channels.map(c=>`<option value="${esc(c.slug)}">${esc(c.display_name)} — ${esc(c.playback_mode.replaceAll('_',' '))}</option>`).join('');$('position-channel').innerHTML=channels.filter(c=>c.playback_mode==='watch_at_your_pace').map(c=>`<option value="${esc(c.slug)}">${esc(c.display_name)}</option>`).join('');$('delete-channel').innerHTML=channels.map(c=>`<option value="${esc(c.slug)}">${esc(c.display_name)}</option>`).join('');const c=state.cache;$('cache').textContent=`Managed cache: ${humanBytes(c.size_bytes)} / ${humanBytes(c.limit_bytes)} · Free: ${humanBytes(c.free_bytes)}`;const r=state.restore_point;$('restore').innerHTML=`<p><span class="pill">Rollback</span> ${r.available?`Restore point created ${esc(r.created_at||'')}`:'No pre-feature restore point available'}</p>`;$('playlists').innerHTML=(state.playlists||[]).map(p=>`<article class="source"><h3>${esc(p.display_name)} <small>${p.status.position_confirmed?`${esc(p.status.state)} · saved at ${duration(p.status.position_seconds)}`:'Starting position required'}</small></h3><div class="scroll"><table><thead><tr><th>#</th><th>Date</th><th>Show</th><th>Episode</th><th>Ready</th></tr></thead><tbody>${p.episodes.map((e,i)=>`<tr><td>${i+1}</td><td>${esc(e.episode_date)}</td><td>${esc(e.show_title)}</td><td>${esc(e.display_title)}${p.status.current&&p.status.current.id===e.id?' <span class="pill">Current</span>':''}</td><td>${esc(e.preparation_state)}</td></tr>`).join('')}</tbody></table></div></article>`).join('')||'<p>No Watch at Your Pace playlists yet.</p>';$('sources').innerHTML=(state.sources||[]).map(s=>`<article class="source"><h3>${esc(s.show_title)} <small>${esc(s.channel_name)} / ${esc(s.daypart_slug)}</small></h3><p><a href="${esc(s.url)}" target="_blank" rel="noreferrer">${esc(s.url)}</a></p><div class="actions"><button onclick="refreshSource(${s.id})">Refresh</button><button onclick="disableSource(${s.id})">Disable</button></div><div class="scroll"><table><thead><tr><th>Use</th><th>Date</th><th>Tie order</th><th>Episode</th><th>Preparation</th><th>Progress</th><th></th></tr></thead><tbody>${s.episodes.map(e=>`<tr><td><input id="selected-${e.id}" type="checkbox" ${e.selected?'checked':''}></td><td><input id="date-${e.id}" type="date" value="${esc(e.episode_date||'')}"></td><td><input id="order-${e.id}" type="number" value="${Number(e.manual_order)||0}" style="width:74px"></td><td>${esc(e.display_title)}${e.metadata_status==='review'?'<br><span class="warn">Date review required</span>':''}${e.catchup_status==='review'?'<br><span class="warn">Older episode needs catch-up decision</span>':''}${e.availability_status!=='available'?`<br><span class="bad">Remote file ${esc(e.availability_status)}</span>`:''}</td><td>${esc(e.preparation_state)}${e.error_detail?`<br><span class="bad">${esc(e.error_detail)}</span>`:''}</td><td>${e.completed_at?'Watched':e.local_path?'Ready locally':'—'}</td><td><div class="actions"><button onclick="saveEpisode(${e.id})">Save</button>${e.metadata_status==='review'?`<button onclick="excludeEpisode(${e.id})">Exclude</button>`:''}<button onclick="startHere('${esc(s.channel_slug)}',${e.id})">Start here</button>${e.availability_status!=='available'?`<button onclick="repairEpisode(${e.id})">Repair</button>`:''}${e.catchup_status==='review'?`<button onclick="catchup(${e.id},'accepted')">Add catch-up</button><button onclick="catchup(${e.id},'excluded')">Exclude</button>`:''}${['failed','review','paused_space'].includes(e.preparation_state)?`<button onclick="retryJob(${e.id})">Retry</button>`:''}</div></td></tr>`).join('')}</tbody></table></div></article>`).join('')||'<p>No internet sources yet.</p>'}
-async function load(){try{const nextState=await api('/api/internet-media');const scrollState=captureScrollState();state=nextState;render();restoreSelectedOption('source-channel',selectedSourceChannel);restoreSelectedOption('position-channel',selectedPositionChannel);restoreSelectedOption('delete-channel',selectedDeleteChannel);restoreScrollState(scrollState)}catch(e){$('overview-message').textContent=e.message;$('overview-message').className='message bad'}}
-$('source-channel').addEventListener('change',()=>{selectedSourceChannel=$('source-channel').value});
+const mediaNames={episodes:'Episodes',movies:'Movies',shorts:'Shorts',blocks:'Complete blocks',
+  commercials:'Commercials',bumpers:'Bumpers',promos:'Promos',filler:'Filler','station-ids':'Station IDs'};
+const isUndated=()=>$('source-ordering').value==='undated';
+function setOptions(id,options,preferred){
+  const select=$(id), previous=preferred||select.value;
+  const markup=options.map(([value,label])=>'<option value="'+esc(value)+'">'+esc(label)+'</option>').join('');
+  if(select.dataset.markup!==markup){select.innerHTML=markup;select.dataset.markup=markup}
+  restoreSelectedOption(id,previous);
+}
+function renderSourceOptions(){
+  const undated=isUndated(), channels=state?.channels||[];
+  setOptions('source-channel',channels.filter(c=>!undated||c.undated_imports).map(c=>
+    [c.slug,c.display_name+' — '+c.playback_mode.replaceAll('_',' ')]),selectedSourceChannel);
+  const channel=channels.find(c=>c.slug===$('source-channel').value);
+  setOptions('daypart',(state?.source_dayparts||[]).filter(scope=>
+    (scope!=='daytime'||undated)&&
+    (channel?.playback_mode!=='watch_at_your_pace'||scope==='all-day')).map(scope=>[scope,scope]));
+  setOptions('source-media-type',(state?.source_media_types||[]).map(type=>[type,mediaNames[type]]));
+  $('media-type-label').style.display=undated?'':'none';
+  $('undated-help').hidden=!undated;
+  $('show-title-label').textContent=undated&&$('source-media-type').value!=='episodes'?'Source name (optional)':'Show name';
+}
+function clearPreview(){
+  previewRequest++;
+  preview=null;
+  $('preview-panel').hidden=true;
+  $('add-source').disabled=true;
+}
+function renderPreview(){
+  const undated=isUndated();
+  for(const id of ['preview-from-label','preview-through-label'])$(id).style.display=undated?'none':'';
+  $('preview-date').hidden=undated;
+  $('select-ready').textContent=undated?'Select all videos':'Select dated episodes in range';
+  $('preview-panel').hidden=false;
+  $('preview-rows').innerHTML=preview.episodes.map(e=>
+    '<tr><td><input class="pick" data-key="'+esc(e.stable_key)+'" type="checkbox" '+
+    (!undated&&e.metadata_status==='ready'?'checked':'')+'></td>'+
+    (undated?'':'<td>'+esc(e.episode_date||'Needs review')+'</td>')+
+    '<td>'+esc(e.display_title)+'</td><td>'+duration(e.duration_seconds)+'</td><td>'+
+    humanBytes(e.size_bytes)+'</td><td class="'+(e.metadata_status==='review'?'warn':'')+'">'+
+    esc(e.metadata_status)+'</td></tr>').join('');
+  $('add-source').disabled=false;
+}
+function episodeFieldValue(input){return input.type==="checkbox"?input.checked:input.value}
+function renderSources(markup,background){
+  const sources=$('sources');
+  if(background&&sources.contains(document.activeElement))return;
+  const drafts=new Map();
+  for(const input of sources.querySelectorAll('input[id]')){
+    const saved=input.type==="checkbox"?input.defaultChecked:input.defaultValue;
+    const value=episodeFieldValue(input);
+    if(value!==saved)drafts.set(input.id,value);
+  }
+  sources.innerHTML=markup;
+  for(const [id,value] of drafts){
+    const input=$(id);
+    if(!input)continue;
+    if(input.type==="checkbox")input.checked=value;
+    else input.value=value;
+  }
+}
+function render(background){const channels=state.channels||[];renderSourceOptions();$('position-channel').innerHTML=channels.filter(c=>c.playback_mode==='watch_at_your_pace').map(c=>`<option value="${esc(c.slug)}">${esc(c.display_name)}</option>`).join('');$('delete-channel').innerHTML=channels.map(c=>`<option value="${esc(c.slug)}">${esc(c.display_name)}</option>`).join('');const c=state.cache;$('cache').textContent=`Managed cache: ${humanBytes(c.size_bytes)} / ${humanBytes(c.limit_bytes)} · Free: ${humanBytes(c.free_bytes)}`;const r=state.restore_point;$('restore').innerHTML=`<p><span class="pill">Rollback</span> ${r.available?`Restore point created ${esc(r.created_at||'')}`:'No pre-feature restore point available'}</p>`;$('playlists').innerHTML=(state.playlists||[]).map(p=>`<article class="source"><h3>${esc(p.display_name)} <small>${p.status.position_confirmed?`${esc(p.status.state)} · saved at ${duration(p.status.position_seconds)}`:'Starting position required'}</small></h3><div class="scroll"><table><thead><tr><th>#</th><th>Date</th><th>Show</th><th>Episode</th><th>Ready</th></tr></thead><tbody>${p.episodes.map((e,i)=>`<tr><td>${i+1}</td><td>${esc(e.episode_date)}</td><td>${esc(e.show_title)}</td><td>${esc(e.display_title)}${p.status.current&&p.status.current.id===e.id?' <span class="pill">Current</span>':''}</td><td>${esc(e.preparation_state)}</td></tr>`).join('')}</tbody></table></div></article>`).join('')||'<p>No Watch at Your Pace playlists yet.</p>';renderSources((state.sources||[]).map(renderSource).join('')||'<p>No internet sources yet.</p>',background)}
+function undatedProgress(source,episode){
+  if(episode.scheduled_aired_at)return 'Aired · kept in library';
+  if(episode.preparation_state==='ready'&&episode.local_path)
+    return source.enabled&&episode.selected?'Waiting for first airing':'Kept in library';
+  if(source.current_item_id===episode.id)return 'Current queue item';
+  return '—';
+}
+const preparationLabels={awaiting_scan:'Awaiting library scan',normalizing:'Normalizing',review:'Library review required',
+  ready:'Ready',downloading:'Downloading',paused_space:'Waiting for free space',failed:'Failed'};
+function renderSource(source){
+  const undated=source.ordering_mode==='undated';
+  const rows=source.episodes.map(episode=>{
+    const id=episode.id, remoteIssue=episode.availability_status!=='available';
+    const actions=['<button onclick="saveEpisode('+id+')">Save</button>'];
+    if(undated?episode.selected:episode.metadata_status==='review')
+      actions.push('<button onclick="excludeEpisode('+id+')">Exclude</button>');
+    if(!undated)actions.push('<button onclick="startHere('+esc(JSON.stringify(source.channel_slug))+','+id+')">Start here</button>');
+    if(remoteIssue)actions.push('<button onclick="repairEpisode('+id+')">Repair</button>');
+    if(!undated&&episode.catchup_status==='review'){
+      actions.push('<button onclick="catchup('+id+',&quot;accepted&quot;)">Add catch-up</button>',
+        '<button onclick="catchup('+id+',&quot;excluded&quot;)">Exclude</button>');
+    }
+    if((!undated||source.enabled)&&['failed','review','paused_space'].includes(episode.preparation_state))
+      actions.push('<button onclick="retryJob('+id+')">Retry</button>');
+    const warning=undated?'':(episode.metadata_status==='review'?'<br><span class="warn">Date review required</span>':'')+
+      (episode.catchup_status==='review'?'<br><span class="warn">Older episode needs catch-up decision</span>':'');
+    const progress=undated?undatedProgress(source,episode):episode.completed_at?'Watched':episode.local_path?'Ready locally':'—';
+    return '<tr><td><input id="selected-'+id+'" type="checkbox" '+(episode.selected?'checked':'')+'></td>'+
+      (undated?'':'<td><input id="date-'+id+'" type="date" value="'+esc(episode.episode_date||'')+'"></td>')+
+      '<td><input id="order-'+id+'" type="number" value="'+(Number(episode.manual_order)||0)+'" style="width:74px"></td>'+
+      '<td>'+esc(episode.display_title)+warning+(remoteIssue?'<br><span class="bad">Remote file '+esc(episode.availability_status)+'</span>':'')+
+      '</td><td>'+esc(preparationLabels[episode.preparation_state]||episode.preparation_state)+
+      (episode.error_detail?'<br><span class="bad">'+esc(episode.error_detail)+'</span>':'')+
+      '</td><td>'+progress+'</td><td><div class="actions">'+actions.join('')+'</div></td></tr>';
+  }).join('');
+  return '<article class="source"><h3>'+esc(source.show_title)+' <small>'+esc(source.channel_name)+' / '+
+    esc(source.daypart_slug)+(undated?' · Undated / '+esc(mediaNames[source.media_type]):'')+
+    (source.enabled?'':' · Disabled')+'</small></h3><p><a href="'+esc(source.url)+'" target="_blank" rel="noreferrer">'+esc(source.url)+
+    '</a></p>'+(source.refresh_error?'<p class="bad">'+esc(source.refresh_error)+'</p>':'')+
+    '<div class="actions"><button onclick="refreshSource('+source.id+')">Refresh</button>'+
+    (source.enabled?'<button onclick="changeSource(this,'+source.id+',&quot;disable&quot;)">Disable</button>':
+      '<button class="danger" onclick="changeSource(this,'+source.id+',&quot;remove&quot;)">Remove source</button>')+
+    '</div><div id="source-action-'+source.id+'" role="status"></div>'+
+    '<div class="scroll"><table><thead><tr><th>Use</th>'+
+    (undated?'<th>Queue order</th>':'<th>Date</th><th>Tie order</th>')+
+    '<th>Title</th><th>Preparation</th><th>Progress</th><th></th></tr></thead><tbody>'+
+    rows+'</tbody></table></div></article>';
+}
+let overviewRequest=0, overviewLoading=false;
+const pendingSourceActions=new Set();
+async function load(background=false){
+  if(background&&(overviewLoading||pendingSourceActions.size))return;
+  const sequence=++overviewRequest;
+  overviewLoading=true;
+  try{
+    const nextState=await api('/api/internet-media');
+    if(sequence!==overviewRequest||(background&&pendingSourceActions.size))return;
+    const scrollState=captureScrollState();
+    state=nextState;
+    render(background);
+    restoreSelectedOption('source-channel',selectedSourceChannel);
+    restoreSelectedOption('position-channel',selectedPositionChannel);
+    restoreSelectedOption('delete-channel',selectedDeleteChannel);
+    restoreScrollState(scrollState);
+  }catch(e){
+    if(sequence===overviewRequest){
+      $('overview-message').textContent=e.message;
+      $('overview-message').className='message bad';
+    }
+  }finally{
+    if(sequence===overviewRequest)overviewLoading=false;
+  }
+}
+$('source-channel').addEventListener('change',()=>{selectedSourceChannel=$('source-channel').value;renderSourceOptions()});
 $('position-channel').addEventListener('change',()=>{selectedPositionChannel=$('position-channel').value});
 $('delete-channel').addEventListener('change',()=>{selectedDeleteChannel=$('delete-channel').value});
 $('channel-mode').onchange=()=>{const scheduled=$('channel-mode').value==='scheduled';$('channel-storage').disabled=scheduled;if(scheduled)$('channel-storage').value='keep'};
 $('save-channel').onclick=async()=>{try{const name=$('channel-name').value;await post('/api/internet-media/channels',{display_name:name,channel_number:$('channel-number').value||null,playback_mode:$('channel-mode').value,storage_mode:$('channel-storage').value,prepare_ahead:$('prepare-ahead').value,same_date_order:$('same-date-order').value.split(',').map(x=>x.trim()).filter(Boolean)});$('channel-message').textContent='Channel saved.';await load()}catch(e){$('channel-message').textContent=e.message;$('channel-message').className='message bad'}};
-$('preview').onclick=async()=>{try{$('source-message').textContent='Reading catalog…';preview=await post('/api/internet-media/preview',{url:$('source-url').value,show_title:$('show-title').value});renderPreview();$('source-message').textContent=`Found ${preview.episodes.length} video episode(s). Review dates before importing.`}catch(e){$('source-message').textContent=e.message;$('source-message').className='message bad'}};
-$('select-ready').onclick=()=>{const from=$('preview-from').value||'0000-00-00',through=$('preview-through').value||'9999-99-99';document.querySelectorAll('.pick').forEach((box,i)=>{const e=preview.episodes[i];box.checked=e.metadata_status==='ready'&&e.episode_date>=from&&e.episode_date<=through})};$('clear-selection').onclick=()=>document.querySelectorAll('.pick').forEach(box=>box.checked=false);
-$('add-source').onclick=async()=>{try{const selected=[...document.querySelectorAll('.pick:checked')].map(x=>x.dataset.key);await post('/api/internet-media/sources',{channel:$('source-channel').value,show_title:$('show-title').value,url:$('source-url').value,daypart_slug:$('daypart').value,selected_keys:selected});preview=null;$('preview-panel').hidden=true;$('source-message').textContent='Source added. Watch at Your Pace channels wait for you to choose a starting position.';await load()}catch(e){$('source-message').textContent=e.message;$('source-message').className='message bad'}};
-async function refreshSource(id){try{await post(`/api/internet-media/sources/${id}/refresh`,{});await load()}catch(e){alert(e.message)}}async function disableSource(id){try{await post(`/api/internet-media/sources/${id}/disable`,{});await load()}catch(e){alert(e.message)}}
-async function saveEpisode(id){try{await post(`/api/internet-media/episodes/${id}`,{selected:$(`selected-${id}`).checked,episode_date:$(`date-${id}`).value||null,manual_order:Number($(`order-${id}`).value)||0});await load()}catch(e){alert(e.message)}}async function excludeEpisode(id){try{await post(`/api/internet-media/episodes/${id}`,{selected:false,excluded:true});await load()}catch(e){alert(e.message)}}async function repairEpisode(id){try{await post(`/api/internet-media/episodes/${id}/repair`,{});await load()}catch(e){alert(e.message)}}async function catchup(id,action){try{await post(`/api/internet-media/episodes/${id}`,{catchup_action:action});await load()}catch(e){alert(e.message)}}async function startHere(channel,id){let value=prompt('Resume timestamp in seconds','0');if(value===null)return;try{await post('/api/internet-media/position',{channel,episode_id:id,position_seconds:Number(value)||0});await load()}catch(e){alert(e.message)}}async function retryJob(episodeId){try{await post('/api/internet-media/retry',{episode_id:episodeId});await load()}catch(e){alert(e.message)}}
+for(const id of ['source-ordering','source-media-type','source-url','show-title']){
+  $(id).addEventListener('input',()=>{clearPreview();renderSourceOptions();$('source-message').textContent=''});
+}
+function sourcePayload(){
+  return {channel:$('source-channel').value,show_title:$('show-title').value,url:$('source-url').value,
+    daypart_slug:$('daypart').value,ordering_mode:$('source-ordering').value,
+    media_type:isUndated()?$('source-media-type').value:'episodes'};
+}
+$('preview').onclick=async()=>{
+  clearPreview();
+  const request=previewRequest, message=$('source-message'), payload=sourcePayload();
+  try{
+    message.className='message';
+    message.textContent='Reading catalog…';
+    const result=await post('/api/internet-media/preview',payload);
+    if(request!==previewRequest)return;
+    preview=result;
+    renderPreview();
+    message.textContent='Found '+preview.episodes.length+' video(s). '+
+      (isUndated()?'Select the titles to import.':'Review dates before importing.');
+  }catch(e){if(request===previewRequest){message.textContent=e.message;message.className='message bad'}}
+};
+$('select-ready').onclick=()=>{
+  const from=$('preview-from').value||'0000-00-00',through=$('preview-through').value||'9999-99-99';
+  document.querySelectorAll('.pick').forEach((box,i)=>{
+    const e=preview.episodes[i];
+    box.checked=isUndated()||(e.metadata_status==='ready'&&e.episode_date>=from&&e.episode_date<=through);
+  });
+};
+$('clear-selection').onclick=()=>document.querySelectorAll('.pick').forEach(box=>box.checked=false);
+$('add-source').onclick=async()=>{
+  const message=$('source-message');
+  try{
+    const selected=[...document.querySelectorAll('.pick:checked')].map(x=>x.dataset.key);
+    if(isUndated()&&!selected.length)throw new Error('Select at least one video to import');
+    $('add-source').disabled=true;
+    const payload=sourcePayload();
+    await post('/api/internet-media/sources',{...payload,selected_keys:selected});
+    clearPreview();
+    message.className='message';
+    message.textContent=payload.ordering_mode==='undated'?'Source added. Preparation runs one video at a time.':
+      'Source added. Watch at Your Pace channels wait for you to choose a starting position.';
+    await load();
+  }catch(e){message.textContent=e.message;message.className='message bad';$('add-source').disabled=!preview}
+};
+async function refreshSource(id){try{await post(`/api/internet-media/sources/${id}/refresh`,{});await load()}catch(e){alert(e.message)}}
+async function changeSource(button,id,action){
+  const source=state?.sources.find(item=>item.id===id);
+  if(!source||pendingSourceActions.has(id))return;
+  const remove=action==='remove';
+  if(remove&&!confirm('Remove '+source.show_title+' from Internet Media? Its catalog and saved progress will be removed. Downloaded files and the channel will stay.'))return;
+  const showMessage=(message,isError=false)=>{
+    for(const target of [$('source-action-'+id),$('source-action-message')]){
+      if(!target)continue;
+      target.className=isError?'message bad':'message';
+      target.textContent=message;
+    }
+  };
+  pendingSourceActions.add(id);
+  button.disabled=true;
+  showMessage(remove?'Removing source…':'Disabling source…');
+  try{
+    await post('/api/internet-media/sources/'+id+'/'+action,{source_key:source.source_key});
+    if(remove)state.sources=state.sources.filter(item=>item.id!==id);
+    else state.sources=state.sources.map(item=>item.id===id?{...item,enabled:false,current_item_id:null}:item);
+    renderSources(state.sources.map(renderSource).join('')||'<p>No internet sources yet.</p>',false);
+    showMessage(remove?source.show_title+' removed. Downloaded files were kept.':
+      source.show_title+' disabled. No new downloads will start from this source.');
+    await load();
+  }catch(e){showMessage(e.message,true)}
+  finally{pendingSourceActions.delete(id);button.disabled=false}
+}
+async function updateEpisode(id,payload,fields){
+  const submitted=fields.map(input=>[input.id,episodeFieldValue(input)]);
+  try{
+    await post(`/api/internet-media/episodes/${id}`,payload);
+    for(const [fieldId,value] of submitted){
+      const input=$(fieldId);
+      if(!input||episodeFieldValue(input)!==value)continue;
+      if(input.type==="checkbox")input.defaultChecked=value;
+      else input.defaultValue=value;
+    }
+    await load();
+  }catch(e){alert(e.message)}
+}
+function saveEpisode(id){
+  const selected=$(`selected-${id}`), date=$(`date-${id}`), order=$(`order-${id}`);
+  const payload={selected:selected.checked,manual_order:Number(order.value)||0};
+  if(date)payload.episode_date=date.value||null;
+  return updateEpisode(id,payload,[selected,date,order].filter(Boolean));
+}
+function excludeEpisode(id){
+  return updateEpisode(id,{selected:false,excluded:true},[$(`selected-${id}`)]);
+}
+async function repairEpisode(id){try{await post(`/api/internet-media/episodes/${id}/repair`,{});await load()}catch(e){alert(e.message)}}
+function catchup(id,action){
+  return updateEpisode(id,{catchup_action:action},[$(`selected-${id}`)]);
+}
+async function startHere(channel,id){let value=prompt('Resume timestamp in seconds','0');if(value===null)return;try{await post('/api/internet-media/position',{channel,episode_id:id,position_seconds:Number(value)||0});await load()}catch(e){alert(e.message)}}async function retryJob(episodeId){try{await post('/api/internet-media/retry',{episode_id:episodeId});await load()}catch(e){alert(e.message)}}
 $('start-date').onclick=async()=>{try{const result=await post('/api/internet-media/position',{channel:$('position-channel').value,start_date:$('position-date').value,position_seconds:Number($('position-seconds').value)||0});$('position-message').textContent=`Position set to ${result.current?.display_title||'selected episode'}.`;await load()}catch(e){$('position-message').textContent=e.message;$('position-message').className='message bad'}};
 $('start-beginning').onclick=async()=>{try{const result=await post('/api/internet-media/position',{channel:$('position-channel').value,start_at_beginning:true,position_seconds:Number($('position-seconds').value)||0});$('position-message').textContent=`Position set to ${result.current?.display_title||'first episode'}.`;await load()}catch(e){$('position-message').textContent=e.message;$('position-message').className='message bad'}};
 async function reviewChannelDeletion(slug){try{if(!slug)throw new Error('Choose a channel');deletePreview=await api(`/api/channels/${encodeURIComponent(slug)}/deletion-preview`);$('delete-name').textContent=deletePreview.display_name;$('delete-required').textContent=deletePreview.confirmation_text;$('delete-summary').textContent=`Records: ${deletePreview.records.assets} media, ${deletePreview.records.schedule_generations} schedules, ${deletePreview.records.internet_sources} sources, ${deletePreview.records.remote_episodes} remote episodes. ${deletePreview.source_files_to_delete} source files and ${deletePreview.unfinished_files_to_delete} unfinished files will be removed.`;$('delete-confirmation').value='';$('delete-ack').checked=false;$('delete-dialog').showModal()}catch(e){$('delete-message').textContent=e.message;$('delete-message').className='message bad'}};
@@ -4152,7 +4481,7 @@ $('preview-delete').onclick=()=>reviewChannelDeletion($('delete-channel').value)
 const requestedDeletion=new URLSearchParams(window.location.search).get('delete');if(requestedDeletion)reviewChannelDeletion(requestedDeletion);
 $('cancel-delete').onclick=()=>$('delete-dialog').close();
 $('confirm-delete').onclick=async()=>{try{const result=await post(`/api/channels/${encodeURIComponent(deletePreview.slug)}/delete`,{confirmation_text:$('delete-confirmation').value,acknowledge_rescan:$('delete-ack').checked,channel_identity:deletePreview.channel_identity});$('delete-dialog').close();selectedDeleteChannel='';$('delete-message').textContent=result.queued?'Deletion queued. You can leave this page; progress appears in Channel folders and queued deletions.':result.scanner_will_recreate?'Channel deleted. Its media folder remains, so a future scan can recreate it.':'Channel deleted. Finished media was preserved.';if(window.refreshChannelAdministration)window.refreshChannelAdministration();await load()}catch(e){$('delete-message').textContent=e.message;$('delete-message').className='message bad'}};
-load();setInterval(load,5000);
+load();setInterval(()=>load(true),5000);
 </script></main></body></html>"""
 
 
@@ -6303,6 +6632,8 @@ def make_handler(config: AppConfig, runtime=None) -> type[BaseHTTPRequestHandler
                             result = service.preview_source(
                                 str(payload.get("url") or ""),
                                 str(payload.get("show_title") or ""),
+                                ordering_mode=str(payload.get("ordering_mode", "chronological")),
+                                media_type=str(payload.get("media_type", "episodes")),
                             )
                         elif parsed.path == "/api/internet-media/channels":
                             result = service.configure_channel(payload)
@@ -6311,14 +6642,24 @@ def make_handler(config: AppConfig, runtime=None) -> type[BaseHTTPRequestHandler
                         elif (
                             len(parts) == 5
                             and parts[:3] == ["api", "internet-media", "sources"]
-                            and parts[4] in {"refresh", "disable"}
+                            and parts[4] in {"refresh", "disable", "remove"}
                         ):
                             source_id = int(parts[3])
                             if parts[4] == "refresh":
                                 result = service.refresh_source(source_id)
-                            else:
-                                service.disable_source(source_id)
+                            elif parts[4] == "disable":
+                                service.disable_source(source_id, expected_key=payload.get("source_key"))
                                 result = {"ok": True, "disabled": source_id}
+                            else:
+                                writer = getattr(runtime, "internet_writer_lock", None)
+                                if writer is not None and not writer.acquire(blocking=False):
+                                    raise ValueError("Internet Media is finishing work. Try Remove source again shortly.")
+                                try:
+                                    service.remove_source(source_id, expected_key=str(payload.get("source_key") or ""))
+                                finally:
+                                    if writer is not None:
+                                        writer.release()
+                                result = {"ok": True, "removed": source_id}
                         elif len(parts) == 5 and parts[:3] == ["api", "internet-media", "episodes"] and parts[4] == "repair":
                             result = service.repair_episode(int(parts[3]))
                         elif len(parts) == 4 and parts[:3] == ["api", "internet-media", "episodes"]:
@@ -7126,6 +7467,13 @@ def make_handler(config: AppConfig, runtime=None) -> type[BaseHTTPRequestHandler
                             raise ValueError("Choose a channel")
                         runtime.tune(channel)
                         message = f"Tuning to {channel}."
+                    elif action == "remote":
+                        try:
+                            runtime.remote_control(str(payload.get("action", "")))
+                        except (PlaybackError, OSError) as exc:
+                            self._json({"error": str(exc)}, 409)
+                            return
+                        message = "Remote command accepted."
                     elif action == "normalization-review":
                         runtime.request_normalization_review(int(payload.get("asset_id", 0)))
                         message = "Playback will briefly stop; a verified original will be restored if available, then normalization review will reopen."
@@ -7294,6 +7642,18 @@ def make_handler(config: AppConfig, runtime=None) -> type[BaseHTTPRequestHandler
                     reroll = payload.get("reroll") is True
                     with connect_database(database_path) as connection:
                         builder = ScheduleBuilder(connection, config)
+                        affected_dates = [target]
+                        if reroll and builder.schedule_preferences(channel)["recurring_enabled"]:
+                            affected_dates.extend(date.fromisoformat(row[0]) for row in connection.execute(
+                                """SELECT g.schedule_date FROM schedule_generations g JOIN channels c ON c.id=g.channel_id
+                                   WHERE c.slug=? AND g.status='active' AND g.locked=0 AND g.schedule_date>?""",
+                                (channel,target.isoformat())))
+                        coordinated = any(rule.enabled and rule.mode != "decorate" and rule.active_on(day)
+                                          for rule in builder.rules.holidays for day in affected_dates)
+                        if coordinated and runtime is not None and not runtime._tv_is_idle():
+                            raise ValueError("Stop TV before generating or rerolling holiday schedules, then try again.")
+                        cancelled = (lambda: not runtime._tv_is_idle()) if coordinated and runtime is not None else None
+                        activation_lock = runtime.lock if cancelled is not None else None
                         refreshed: list[date] = []
                         locked: list[date] = []
                         if reroll:
@@ -7301,10 +7661,11 @@ def make_handler(config: AppConfig, runtime=None) -> type[BaseHTTPRequestHandler
                                 channel,
                                 target,
                                 reroll_token=secrets.token_hex(16),
+                                cancelled=cancelled, activation_lock=activation_lock,
                             )
                         else:
-                            result = builder.generate_day(channel, target)
-                except (ValueError, json.JSONDecodeError) as exc:
+                            result = builder.generate_day(channel, target, cancelled=cancelled, activation_lock=activation_lock)
+                except (ValueError, json.JSONDecodeError, ProcessCancelled) as exc:
                     self._json({"error": str(exc)}, 400)
                     return
                 self._json(

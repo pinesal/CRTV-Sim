@@ -17,18 +17,21 @@ import uuid
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Iterable
 
+from retrotv.asset_paths import require_writable_path
 from retrotv.classification import resolve_channel_root, slugify
 from retrotv.ai_announcements import verified_ssl_context
 from retrotv.config import AppConfig
 from retrotv.db import transaction, utc_now
+from retrotv.media_folders import MEDIA_TYPES
 from retrotv.normalization import NormalizationAnalyzer
 from retrotv.probe import decode_sample, probe_media
 
 
 SOURCE_SCHEMA_VERSION = 1
+UNDATED_SOURCE_SCHEMA_VERSION = 2
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".m4v", ".avi", ".mov", ".webm", ".wmv", ".ts", ".mpg", ".mpeg"}
 DATE_PATTERNS = (
     re.compile(r"(?<!\d)(?P<y>19\d{2}|20\d{2})[-_.](?P<m>0?[1-9]|1[0-2])[-_.](?P<d>0?[1-9]|[12]\d|3[01])(?!\d)"),
@@ -272,6 +275,26 @@ def _safe_component(value: str, fallback: str) -> str:
     return cleaned[:120] or fallback
 
 
+def _source_options(payload: dict[str, Any]) -> tuple[str, str]:
+    ordering = str(payload.get("ordering_mode", "chronological"))
+    media_type = str(payload.get("media_type", "episodes"))
+    if ordering not in {"chronological", "undated"}:
+        raise ValueError("Unknown Internet Media ordering")
+    if media_type not in MEDIA_TYPES or (ordering == "chronological" and media_type != "episodes"):
+        raise ValueError("Choose a supported media type for this ordering")
+    return ordering, media_type
+
+
+def _undated_order(item: dict[str, Any]) -> tuple[int, tuple[Any, ...], str]:
+    title = str(item["display_title"]).casefold()
+    return (
+        int(item.get("manual_order", 0)),
+        tuple(int(part) if index % 2 else part
+              for index, part in enumerate(re.split(r"([0-9]+)", title))),
+        str(item["stable_key"]),
+    )
+
+
 class InternetMediaService:
     def __init__(
         self,
@@ -289,6 +312,9 @@ class InternetMediaService:
         )
 
     def channels(self) -> list[dict[str, object]]:
+        from retrotv.synthetic import weather_channel_definition
+
+        reserved = {"shared", "guide", weather_channel_definition(self.config).slug}
         rows = self.connection.execute(
             """
             SELECT c.id,c.slug,c.display_name,c.channel_number,c.enabled,
@@ -304,9 +330,27 @@ class InternetMediaService:
         for row in rows:
             item = dict(row)
             item["enabled"] = bool(item["enabled"])
+            item["undated_imports"] = (
+                item["enabled"] and item["playback_mode"] == "scheduled" and item["slug"] not in reserved
+            )
             item["same_date_order"] = json.loads(str(item.pop("same_date_order_json")))
             output.append(item)
         return output
+
+    def source_dayparts(self) -> list[str]:
+        configured = [
+            slugify(str(item["slug"])) for item in self.config.data.get("scheduling", {}).get("dayparts", [])
+            if isinstance(item, dict) and item.get("slug")
+        ]
+        if not configured:
+            configured = self.config.data.get("library", {}).get("dayparts", [])
+        return list(dict.fromkeys(["all-day", "daytime", *configured]))
+
+    def _validate_undated_channel(self, slug: str, mode: str) -> None:
+        from retrotv.synthetic import weather_channel_definition
+
+        if mode != "scheduled" or slug in {"shared", "guide", weather_channel_definition(self.config).slug}:
+            raise ValueError("Undated imports require a scheduled programming channel")
 
     def configure_channel(self, payload: dict[str, Any]) -> dict[str, object]:
         slug = slugify(str(payload.get("slug") or payload.get("display_name") or ""))
@@ -337,6 +381,12 @@ class InternetMediaService:
                 raise ValueError("Channel number must be between 1 and 999")
         now = utc_now()
         with transaction(self.connection):
+            if mode == "watch_at_your_pace" and self.connection.execute(
+                """SELECT 1 FROM internet_sources s JOIN channels c ON c.id=s.channel_id
+                   WHERE c.slug=? AND s.ordering_mode='undated' AND s.enabled=1 LIMIT 1""",
+                (slug,),
+            ).fetchone():
+                raise ValueError("Disable undated sources before switching to Watch at Your Pace")
             self.connection.execute(
                 """INSERT INTO channels(slug,display_name,channel_number,enabled)
                    VALUES (?,?,?,1)
@@ -361,11 +411,26 @@ class InternetMediaService:
         PreparationService(self.connection, self.config).queue_channel(slug)
         return next(item for item in self.channels() if item["slug"] == slug)
 
-    def preview_source(self, url: str, show_title: str) -> dict[str, object]:
+    def preview_source(
+        self, url: str, show_title: str, *, ordering_mode: str = "chronological",
+        media_type: str = "episodes",
+    ) -> dict[str, object]:
+        _source_options({"ordering_mode": ordering_mode, "media_type": media_type})
         title = show_title.strip()
-        if not title:
+        if not title and media_type == "episodes":
             raise ValueError("Show name is required")
-        return self.client.preview(url.strip(), title)
+        title = title or media_type.replace("-", " ").title()
+        result = self.client.preview(url.strip(), title)
+        if ordering_mode == "undated":
+            episodes = []
+            for item in result["episodes"]:
+                episode = {**item, "metadata_status": "ready"}
+                if item.get("episode_date") and item["display_title"] == f"{title} — {item['episode_date']}":
+                    episode["display_title"] = f"{title} — {PureWindowsPath(item['remote_filename']).stem}"
+                episodes.append(episode)
+            episodes.sort(key=_undated_order)
+            return {**result, "episodes": episodes}
+        return result
 
     def sync_source_files(self) -> dict[str, int]:
         """Register valid source sidecars dropped into ordinary channel folders."""
@@ -379,13 +444,24 @@ class InternetMediaService:
                 if path.stat().st_size > 1024 * 1024:
                     raise ValueError("Source file is too large")
                 document = json.loads(path.read_text(encoding="utf-8-sig"))
-                if document.get("schema_version") != SOURCE_SCHEMA_VERSION:
+                version = document.get("schema_version")
+                if version not in {SOURCE_SCHEMA_VERSION, UNDATED_SOURCE_SCHEMA_VERSION}:
                     raise ValueError("Unsupported source-file schema version")
                 relative = path.relative_to(media_root)
                 parts = relative.parts
-                if len(parts) < 5 or parts[2].casefold() != "episodes":
-                    raise ValueError("Source files must be under channel/daypart/episodes/show")
+                ordering, media_type = _source_options(document)
+                if ordering == "undated" and version != UNDATED_SOURCE_SCHEMA_VERSION:
+                    raise ValueError("Undated source files require schema version 2")
+                minimum_parts = 5 if media_type == "episodes" else 4
+                if len(parts) < minimum_parts or parts[2].casefold() != media_type:
+                    raise ValueError("Source file folder must match its media type")
                 channel_slug = slugify(parts[0])
+                if ordering == "undated":
+                    if len(parts) != minimum_parts or parts[1].casefold() not in self.source_dayparts():
+                        raise ValueError("Invalid undated source folder")
+                    path.resolve().relative_to(media_root.resolve())
+                    if path.resolve() != media_root.resolve() / relative:
+                        raise ValueError("Undated source folders must be inside managed media")
                 channel = self.connection.execute(
                     "SELECT id FROM channels WHERE slug=?", (channel_slug,)
                 ).fetchone()
@@ -407,30 +483,46 @@ class InternetMediaService:
                 else:
                     channel_id = int(channel[0])
                 source_key = str(document.get("source_key") or "").strip()
-                show_title = str(document.get("show_title") or parts[3]).strip()
+                show_title = str(document.get("show_title") or (
+                    parts[3] if media_type == "episodes" else media_type.replace("-", " ").title()
+                )).strip()
                 url = str(document.get("url") or "").strip()
                 enabled = int(bool(document.get("enabled", True)))
                 if not source_key or not show_title or not url:
                     raise ValueError("Source file requires source_key, show_title, and url")
-                preview = self.preview_source(url, show_title)
+                if ordering == "undated":
+                    mode = self.connection.execute(
+                        "SELECT playback_mode FROM channel_playback_preferences WHERE channel_id=?",
+                        (channel_id,),
+                    ).fetchone()
+                    self._validate_undated_channel(channel_slug, str(mode[0]) if enabled and mode else "scheduled")
+                preview = self.preview_source(url, show_title, ordering_mode=ordering, media_type=media_type)
+                if not self.connection.in_transaction:
+                    self.connection.execute("BEGIN IMMEDIATE")
+                # Disable or removal may have changed the sidecar during the catalog request.
+                if not path.is_file() or json.loads(path.read_text(encoding="utf-8-sig")) != document:
+                    self.connection.rollback()
+                    continue
                 existing = self.connection.execute(
-                    "SELECT id FROM internet_sources WHERE source_key=?", (source_key,)
+                    "SELECT id,ordering_mode,media_type FROM internet_sources WHERE source_key=?", (source_key,)
                 ).fetchone()
                 now = utc_now()
                 if existing is None:
                     cursor = self.connection.execute(
                         """INSERT INTO internet_sources(
                              source_key,channel_id,source_type,url,show_title,daypart_slug,
-                             source_relative_path,enabled,created_at,refreshed_at)
-                           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                             source_relative_path,enabled,created_at,refreshed_at,ordering_mode,media_type)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (
                             source_key, channel_id, preview["source_type"], url, show_title,
-                            parts[1].casefold(), relative.as_posix(), enabled, now, now,
+                            parts[1].casefold(), relative.as_posix(), enabled, now, now, ordering, media_type,
                         ),
                     )
                     source_id = int(cursor.lastrowid)
                     totals["created"] += 1
                 else:
+                    if (existing["ordering_mode"], existing["media_type"]) != (ordering, media_type):
+                        raise ValueError("Add a new source to change ordering or media type")
                     source_id = int(existing[0])
                     self.connection.execute(
                         """UPDATE internet_sources SET channel_id=?,source_type=?,url=?,show_title=?,
@@ -453,6 +545,7 @@ class InternetMediaService:
         return totals
 
     def add_source(self, payload: dict[str, Any]) -> dict[str, object]:
+        ordering, media_type = _source_options(payload)
         channel_slug = slugify(str(payload.get("channel") or ""))
         row = self.connection.execute(
             "SELECT id FROM channels WHERE slug=? AND enabled=1", (channel_slug,)
@@ -465,6 +558,8 @@ class InternetMediaService:
             (channel_id,),
         ).fetchone()
         mode = str(preferences[0]) if preferences else "scheduled"
+        if ordering == "undated":
+            self._validate_undated_channel(channel_slug, mode)
         if preferences is None:
             self.connection.execute(
                 """INSERT INTO channel_playback_preferences(
@@ -474,30 +569,46 @@ class InternetMediaService:
             )
             self.connection.commit()
         show_title = str(payload.get("show_title") or "").strip()
-        preview = self.preview_source(str(payload.get("url") or ""), show_title)
+        if not show_title and media_type != "episodes":
+            show_title = media_type.replace("-", " ").title()
+        preview = self.preview_source(str(payload.get("url") or ""), show_title,
+                                      ordering_mode=ordering, media_type=media_type)
         daypart = str(payload.get("daypart_slug") or "all-day").strip().casefold()
         if mode == "watch_at_your_pace":
             daypart = "all-day"
-        allowed_dayparts = set(self.config.data.get("library", {}).get("dayparts", [])) | {"all-day"}
+        allowed_dayparts = set(self.source_dayparts())
+        if ordering == "chronological":
+            allowed_dayparts.update(self.config.data.get("library", {}).get("dayparts", []))
         if daypart not in allowed_dayparts:
             raise ValueError("Unknown daypart")
         source_key = str(payload.get("source_key") or uuid.uuid4())
+        if _safe_component(source_key, "") != source_key or source_key in {".", ".."}:
+            raise ValueError("Invalid source identity")
         show_folder = _safe_component(show_title, "Internet Show")
         channel_root = resolve_channel_root(self.config.storage_root("media"), channel_slug)
-        relative = Path(channel_root.name) / daypart / "episodes" / show_folder / f"{source_key}.source.json"
+        folder = Path(channel_root.name) / daypart / media_type
+        if media_type == "episodes":
+            folder /= show_folder
+        relative = folder / f"{source_key}.source.json"
         absolute = self.config.storage_root("media") / relative
+        if ordering == "undated" and absolute.resolve() != self.config.storage_root("media").resolve() / relative:
+            raise ValueError("Undated source folders must be inside managed media")
+        if absolute.exists():
+            raise ValueError("An Internet Media source already uses this file")
         selected_keys = payload.get("selected_keys", [])
         if not isinstance(selected_keys, list):
             raise ValueError("Selected episodes must be a list")
         selected = {str(value) for value in selected_keys}
         source_document = {
-            "schema_version": SOURCE_SCHEMA_VERSION,
+            "schema_version": UNDATED_SOURCE_SCHEMA_VERSION if ordering == "undated" else SOURCE_SCHEMA_VERSION,
             "source_key": source_key,
             "url": preview["source_url"],
             "source_type": preview["source_type"],
             "show_title": show_title,
             "enabled": True,
             "selected_keys": sorted(selected),
+            "ordering_mode": ordering,
+            "media_type": media_type,
         }
         absolute.parent.mkdir(parents=True, exist_ok=True)
         temporary = absolute.with_name(f".{absolute.name}.{os.getpid()}.tmp")
@@ -508,11 +619,16 @@ class InternetMediaService:
         now = utc_now()
         try:
             with transaction(self.connection):
+                if ordering == "undated":
+                    self._validate_undated_channel(channel_slug, str(self.connection.execute(
+                        "SELECT playback_mode FROM channel_playback_preferences WHERE channel_id=?",
+                        (channel_id,),
+                    ).fetchone()[0]))
                 cursor = self.connection.execute(
                     """INSERT INTO internet_sources(
                          source_key,channel_id,source_type,url,show_title,daypart_slug,
-                         source_relative_path,enabled,created_at,refreshed_at)
-                       VALUES (?,?,?,?,?,?,?,1,?,?)""",
+                         source_relative_path,enabled,created_at,refreshed_at,ordering_mode,media_type)
+                       VALUES (?,?,?,?,?,?,?,1,?,?,?,?)""",
                     (
                         source_key,
                         channel_id,
@@ -523,6 +639,8 @@ class InternetMediaService:
                         relative.as_posix(),
                         now,
                         now,
+                        ordering,
+                        media_type,
                     ),
                 )
                 source_id = int(cursor.lastrowid)
@@ -540,6 +658,9 @@ class InternetMediaService:
     ) -> None:
         now = utc_now()
         incoming: set[str] = set()
+        undated = self.connection.execute(
+            "SELECT ordering_mode FROM internet_sources WHERE id=?", (source_id,),
+        ).fetchone()[0] == "undated"
         current_date_row = self.connection.execute(
             """SELECT current.episode_date
                FROM internet_sources source
@@ -559,7 +680,7 @@ class InternetMediaService:
                    FROM remote_episodes WHERE source_id=? AND stable_key=?""",
                 (source_id, key),
             ).fetchone()
-            if existing is None and episode.get("episode_date"):
+            if existing is None and not undated and episode.get("episode_date"):
                 candidates = self.connection.execute(
                     """SELECT id FROM remote_episodes
                        WHERE source_id=? AND episode_date=? AND metadata_status!='excluded'""",
@@ -591,7 +712,7 @@ class InternetMediaService:
             if existing is None:
                 catchup = (
                     "review"
-                    if selected_keys is None
+                    if not undated and selected_keys is None
                     and current_date
                     and episode.get("episode_date")
                     and str(episode["episode_date"]) < current_date
@@ -666,6 +787,8 @@ class InternetMediaService:
         ]
         result = dict(source)
         result["enabled"] = bool(result["enabled"])
+        if source["ordering_mode"] == "undated":
+            episodes.sort(key=_undated_order)
         result["episodes"] = episodes
         return result
 
@@ -693,6 +816,8 @@ class InternetMediaService:
                 continue
         return {
             "channels": channels,
+            "source_dayparts": self.source_dayparts(),
+            "source_media_types": MEDIA_TYPES,
             "sources": sources,
             "playlists": playlists,
             "cache": PreparationService(self.connection, self.config).cache_status(),
@@ -700,12 +825,13 @@ class InternetMediaService:
 
     def refresh_source(self, source_id: int) -> dict[str, object]:
         source = self.connection.execute(
-            "SELECT url,show_title FROM internet_sources WHERE id=?", (source_id,)
+            "SELECT url,show_title,ordering_mode,media_type FROM internet_sources WHERE id=?", (source_id,)
         ).fetchone()
         if source is None:
             raise ValueError("Internet source not found")
         try:
-            preview = self.preview_source(str(source["url"]), str(source["show_title"]))
+            preview = self.preview_source(str(source["url"]), str(source["show_title"]),
+                                          ordering_mode=source["ordering_mode"], media_type=source["media_type"])
             with transaction(self.connection):
                 self._upsert_episodes(source_id, preview["episodes"])
                 self.connection.execute(
@@ -721,22 +847,29 @@ class InternetMediaService:
         return self.source_detail(source_id)
 
     def update_episode(self, episode_id: int, payload: dict[str, Any]) -> dict[str, object]:
-        row = self.connection.execute("SELECT * FROM remote_episodes WHERE id=?", (episode_id,)).fetchone()
+        row = self.connection.execute(
+            """SELECT e.*,s.ordering_mode,c.slug channel_slug FROM remote_episodes e
+               JOIN internet_sources s ON s.id=e.source_id JOIN channels c ON c.id=s.channel_id
+               WHERE e.id=?""", (episode_id,),
+        ).fetchone()
         if row is None:
             raise ValueError("Episode not found")
         selected = int(bool(payload.get("selected", row["selected"])))
+        undated = row["ordering_mode"] == "undated"
         excluded = bool(payload.get("excluded", False))
-        raw_date = payload.get("episode_date", row["episode_date"])
+        if undated and excluded:
+            selected = 0
+        raw_date = row["episode_date"] if undated else payload.get("episode_date", row["episode_date"])
         episode_date = None
         if raw_date:
             try:
                 episode_date = date.fromisoformat(str(raw_date)).isoformat()
             except ValueError as exc:
                 raise ValueError("Episode date must use YYYY-MM-DD") from exc
-        status = "excluded" if excluded else "ready" if episode_date else "review"
+        status = "excluded" if excluded else "ready" if undated or episode_date else "review"
         catchup_action = str(payload.get("catchup_action") or "").casefold()
         catchup_status = str(row["catchup_status"])
-        if catchup_action in {"accepted", "excluded"}:
+        if not undated and catchup_action in {"accepted", "excluded"}:
             catchup_status = catchup_action
             selected = int(catchup_action == "accepted" and not excluded)
         self.connection.execute(
@@ -745,7 +878,9 @@ class InternetMediaService:
             (
                 selected,
                 episode_date,
-                "manual" if episode_date else "manual_excluded" if excluded else None,
+                ("manual_excluded" if excluded else
+                 None if row["date_source"] == "manual_excluded" else row["date_source"])
+                if undated else "manual" if episode_date else "manual_excluded" if excluded else None,
                 status,
                 int(payload.get("manual_order", row["manual_order"])),
                 catchup_status,
@@ -753,28 +888,26 @@ class InternetMediaService:
                 episode_id,
             ),
         )
+        self._write_source_selection(int(row["source_id"]))
         self.connection.commit()
-        source = self.connection.execute(
-            """SELECT e.source_id,c.slug channel_slug FROM remote_episodes e
-               JOIN internet_sources s ON s.id=e.source_id
-               JOIN channels c ON c.id=s.channel_id WHERE e.id=?""",
-            (episode_id,),
-        ).fetchone()
-        if source:
-            self._write_source_selection(int(source["source_id"]))
-            PreparationService(self.connection, self.config).queue_channel(
-                str(source["channel_slug"])
-            )
+        PreparationService(self.connection, self.config).queue_channel(str(row["channel_slug"]))
         return dict(self.connection.execute("SELECT * FROM remote_episodes WHERE id=?", (episode_id,)).fetchone())
+
+    def _source_file(self, relative_path: str) -> Path:
+        root = self.config.storage_root("media").resolve()
+        path = root / relative_path
+        if not path.is_relative_to(root) or path.resolve() != path or not path.name.endswith(".source.json"):
+            raise ValueError("The Internet Media source file is outside its managed folder")
+        return require_writable_path(self.connection, path)
 
     def _write_source_selection(self, source_id: int) -> None:
         source = self.connection.execute(
-            "SELECT source_key,url,source_type,show_title,source_relative_path FROM internet_sources WHERE id=?",
+            "SELECT * FROM internet_sources WHERE id=?",
             (source_id,),
         ).fetchone()
         if source is None:
             return
-        path = self.config.storage_root("media") / Path(source["source_relative_path"])
+        path = self._source_file(source["source_relative_path"])
         if not path.is_file():
             return
         keys = [
@@ -785,59 +918,97 @@ class InternetMediaService:
             )
         ]
         document = {
-            "schema_version": SOURCE_SCHEMA_VERSION,
+            "schema_version": (UNDATED_SOURCE_SCHEMA_VERSION
+                               if source["ordering_mode"] == "undated" else SOURCE_SCHEMA_VERSION),
             "source_key": source["source_key"],
             "url": source["url"],
             "source_type": source["source_type"],
             "show_title": source["show_title"],
-            "enabled": bool(
-                self.connection.execute(
-                    "SELECT enabled FROM internet_sources WHERE id=?", (source_id,)
-                ).fetchone()[0]
-            ),
+            "enabled": bool(source["enabled"]),
             "selected_keys": keys,
+            "ordering_mode": source["ordering_mode"],
+            "media_type": source["media_type"],
         }
-        temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        temporary.write_text(
-            json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-        )
-        os.replace(temporary, path)
-
-    def disable_source(self, source_id: int) -> None:
-        row = self.connection.execute(
-            """SELECT s.source_relative_path,c.slug channel_slug FROM internet_sources s
-               JOIN channels c ON c.id=s.channel_id WHERE s.id=?""",
-            (source_id,),
-        ).fetchone()
-        if row is None:
-            raise ValueError("Internet source not found")
-        self.connection.execute("UPDATE internet_sources SET enabled=0 WHERE id=?", (source_id,))
-        self.connection.execute(
-            """UPDATE internet_preparation_jobs SET
-                 cancel_requested=CASE WHEN state IN ('downloading','validating','analyzing','normalizing') THEN 1 ELSE 0 END,
-                 state=CASE WHEN state IN ('queued','retry','paused_space') THEN 'cataloged' ELSE state END,
-                 retry_after=NULL,updated_at=?
-               WHERE episode_id IN (SELECT id FROM remote_episodes WHERE source_id=?)
-                 AND state NOT IN ('ready','completed','awaiting_scan')""",
-            (utc_now(), source_id),
-        )
-        self.connection.commit()
-        path = self.config.storage_root("media") / Path(str(row["source_relative_path"]))
-        if path.is_file():
-            document = json.loads(path.read_text(encoding="utf-8-sig"))
-            document["enabled"] = False
-            temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
             temporary.write_text(
                 json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
             )
             os.replace(temporary, path)
-        PreparationService(self.connection, self.config).queue_channel(
-            str(row["channel_slug"])
-        )
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def disable_source(self, source_id: int, *, expected_key: str | None = None) -> None:
+        with self.connection:
+            updated = self.connection.execute(
+                """UPDATE internet_sources SET enabled=0,current_item_id=NULL
+                   WHERE id=? AND (? IS NULL OR source_key=?)""",
+                (source_id, expected_key, expected_key),
+            )
+            if not updated.rowcount:
+                raise ValueError("The source is unavailable. Refresh Internet Media before disabling it.")
+            self.connection.execute(
+                """UPDATE internet_preparation_jobs SET
+                     cancel_requested=CASE WHEN state IN ('downloading','validating','analyzing','normalizing') THEN 1 ELSE 0 END,
+                     state=CASE WHEN state IN ('queued','retry','paused_space') THEN 'cataloged' ELSE state END,
+                     retry_after=NULL,updated_at=?
+                   WHERE episode_id IN (SELECT id FROM remote_episodes WHERE source_id=?)
+                     AND NOT EXISTS (
+                         SELECT 1 FROM remote_episodes e
+                         WHERE e.id=episode_id AND e.retained=1 AND e.local_path IS NOT NULL)
+                     AND state NOT IN ('ready','completed','awaiting_scan')""",
+                (utc_now(), source_id),
+            )
+            self._write_source_selection(source_id)
+
+    def remove_source(self, source_id: int, *, expected_key: str) -> None:
+        with self.connection:
+            self.connection.execute("BEGIN IMMEDIATE")
+            source = self.connection.execute(
+                "SELECT enabled,source_key,source_relative_path FROM internet_sources WHERE id=?", (source_id,),
+            ).fetchone()
+            if source is None:
+                raise ValueError("Internet source not found")
+            if source["source_key"] != expected_key:
+                raise ValueError("The source changed. Refresh Internet Media before removing it.")
+            if source["enabled"]:
+                raise ValueError("Disable the source before removing it")
+            jobs = self.connection.execute(
+                """SELECT j.state,e.retained,e.local_path,e.asset_id
+                   FROM internet_preparation_jobs j JOIN remote_episodes e ON e.id=j.episode_id
+                   WHERE e.source_id=?""", (source_id,),
+            ).fetchall()
+            if any(job["state"] in {"downloading", "validating", "analyzing", "normalizing"}
+                   and not (job["retained"] and job["local_path"]) for job in jobs):
+                raise ValueError("This source is still stopping a download. Try Remove source again shortly.")
+            root = self.config.storage_root("media").resolve()
+            for job in jobs:
+                if not job["retained"] or not job["local_path"] or job["state"] in {"ready", "completed"}:
+                    continue
+                path = Path(job["local_path"]).resolve()
+                if path.is_relative_to(root):
+                    # Drop the import hold through normal classification at the next scan.
+                    self.connection.execute(
+                        """UPDATE assets SET modified_ns=-1 WHERE enabled_for_scheduling=0
+                           AND source_root_id IN (SELECT id FROM storage_roots
+                               WHERE logical_name='media' AND source_kind='managed')
+                           AND (id=? OR source_relative_path=?)""",
+                        (job["asset_id"], path.relative_to(root).as_posix()),
+                    )
+            self.connection.execute(
+                """UPDATE watch_progress SET current_episode_id=NULL,position_seconds=0,
+                       state='not_started',position_confirmed=0,updated_at=?
+                   WHERE current_episode_id IN (SELECT id FROM remote_episodes WHERE source_id=?)""",
+                (utc_now(), source_id),
+            )
+            self.connection.execute("DELETE FROM internet_sources WHERE id=?", (source_id,))
+            self._source_file(source["source_relative_path"]).unlink(missing_ok=True)
 
     def repair_episode(self, episode_id: int) -> dict[str, object]:
         row = self.connection.execute(
-            "SELECT source_id FROM remote_episodes WHERE id=?", (episode_id,)
+            """SELECT e.source_id,s.ordering_mode
+               FROM remote_episodes e JOIN internet_sources s ON s.id=e.source_id WHERE e.id=?""",
+            (episode_id,),
         ).fetchone()
         if row is None:
             raise ValueError("Episode not found")
@@ -854,14 +1025,15 @@ class InternetMediaService:
                 "UPDATE remote_episodes SET availability_status='available',updated_at=? WHERE id=?",
                 (now, episode_id),
             )
-            self.connection.execute(
-                """INSERT INTO internet_preparation_jobs(episode_id,state,priority,created_at,updated_at)
-                   VALUES (?,'queued',0,?,?)
-                   ON CONFLICT(episode_id) DO UPDATE SET state='queued',priority=0,
-                      cancel_requested=0,retry_after=NULL,error_detail=NULL,
-                      completed_at=NULL,updated_at=excluded.updated_at""",
-                (episode_id, now, now),
-            )
+            if row["ordering_mode"] == "chronological":
+                self.connection.execute(
+                    """INSERT INTO internet_preparation_jobs(episode_id,state,priority,created_at,updated_at)
+                       VALUES (?,'queued',0,?,?)
+                       ON CONFLICT(episode_id) DO UPDATE SET state='queued',priority=0,
+                          cancel_requested=0,retry_after=NULL,error_detail=NULL,
+                          completed_at=NULL,updated_at=excluded.updated_at""",
+                    (episode_id, now, now),
+                )
         return self.source_detail(source_id)
 
     def set_watching_position(
@@ -950,6 +1122,7 @@ class WatchProgressService:
                FROM remote_episodes e JOIN internet_sources s ON s.id=e.source_id
                LEFT JOIN internet_preparation_jobs j ON j.episode_id=e.id
                WHERE s.channel_id=? AND s.enabled=1 AND e.selected=1
+                 AND s.ordering_mode='chronological'
                  AND e.metadata_status='ready' AND e.availability_status='available'
                ORDER BY e.episode_date,e.manual_order,e.id""",
             (int(channel["id"]),),
@@ -1118,6 +1291,7 @@ class PreparationService:
                    FROM remote_episodes e JOIN internet_sources s ON s.id=e.source_id
                    LEFT JOIN internet_preparation_jobs j ON j.episode_id=e.id
                    WHERE s.channel_id=? AND s.enabled=1 AND e.selected=1
+                     AND s.ordering_mode='chronological'
                      AND e.metadata_status='ready' AND e.availability_status='available'
                    ORDER BY e.episode_date,e.manual_order,e.id""",
                 (int(channel["id"]),),
@@ -1140,7 +1314,7 @@ class PreparationService:
             """SELECT e.id,se.ends_at FROM remote_episodes e
                JOIN internet_sources s ON s.id=e.source_id
                JOIN schedule_entries se ON se.asset_id=e.asset_id
-               WHERE s.channel_id=? AND e.scheduled_aired_at IS NULL
+               WHERE s.channel_id=? AND s.ordering_mode='chronological' AND e.scheduled_aired_at IS NULL
                  AND e.asset_id IS NOT NULL""",
             (channel_id,),
         ).fetchall()
@@ -1162,6 +1336,91 @@ class PreparationService:
             )
             self.connection.commit()
         return len(aired)
+
+    def _undated_airtime(self, episode_id: int, channel_id: int, now: datetime) -> str | None:
+        rows = self.connection.execute(
+            """SELECT se.*,m.duration_seconds,sg.activated_at,
+                      a.media_type IN ('episode','movie','short','complete_block') AS full_program
+               FROM remote_episodes e
+               JOIN assets a ON a.id=e.asset_id
+               JOIN asset_media_info m ON m.asset_id=a.id
+               JOIN schedule_entries se ON se.asset_id=a.id
+               JOIN schedule_generations sg ON sg.id=se.generation_id
+               WHERE e.id=? AND e.scheduled_aired_at IS NULL
+                 AND se.channel_id=? AND sg.channel_id=se.channel_id
+                 AND sg.status='active' AND sg.validation_status='valid'
+               ORDER BY sg.schedule_date,se.sequence_position""",
+            (episode_id, channel_id),
+        )
+        offsets = {}
+        for row in rows:
+            try:
+                end = datetime.fromisoformat(row["ends_at"])
+                starts = datetime.fromisoformat(row["starts_at"])
+                activated = datetime.fromisoformat(row["activated_at"]) if row["activated_at"] else None
+            except (ValueError, TypeError):
+                continue
+            end = end if end.tzinfo else end.replace(tzinfo=UTC)
+            starts = starts if starts.tzinfo else starts.replace(tzinfo=UTC)
+            if activated and activated.tzinfo is None:
+                activated = activated.replace(tzinfo=UTC)
+            if end > now or (activated and starts < activated):
+                continue
+            if not row["full_program"]:
+                return end.isoformat()
+            group = row["programming_block_id"]
+            if group is None:
+                group = row["sequence_group"]
+            occurrence = (row["generation_id"], group if group is not None else -row["id"])
+            start_ms, end_ms = row["media_start_ms"], row["media_end_ms"]
+            if start_ms == 0 or offsets.get(occurrence) == start_ms:
+                offsets[occurrence] = end_ms
+                if row["duration_seconds"] and end_ms >= round(row["duration_seconds"] * 1000):
+                    return end.isoformat()
+            else:
+                offsets.pop(occurrence, None)
+        return None
+
+    def _queue_undated(self, channel_id: int) -> list[dict[str, object]]:
+        sources = self.connection.execute(
+            """SELECT id,current_item_id FROM internet_sources
+               WHERE channel_id=? AND ordering_mode='undated' AND enabled=1 ORDER BY id""",
+            (channel_id,),
+        ).fetchall()
+        required = []
+        now = datetime.now(UTC)
+        for source in sources:
+            candidates = [dict(row) for row in self.connection.execute(
+                """SELECT e.id,e.manual_order,e.display_title,e.stable_key,e.asset_id,
+                          e.availability_status,e.local_path FROM remote_episodes e
+                   WHERE e.source_id=? AND e.selected=1 AND e.metadata_status='ready'
+                     AND e.scheduled_aired_at IS NULL""",
+                (source["id"],),
+            )]
+            current = next((item for item in candidates if item["id"] == source["current_item_id"]), None)
+            if current is None:
+                candidates.sort(key=_undated_order)
+            else:
+                candidates.remove(current)
+                candidates = [current, *sorted(candidates, key=_undated_order)]
+            next_item = None
+            for item in candidates:
+                aired = self._undated_airtime(int(item["id"]), channel_id, now) if item["asset_id"] else None
+                if aired is None:
+                    next_item = item
+                    break
+                self.connection.execute(
+                    "UPDATE remote_episodes SET scheduled_aired_at=?,updated_at=? WHERE id=?",
+                    (aired, utc_now(), item["id"]),
+                )
+            item_id = next_item["id"] if next_item else None
+            if item_id != source["current_item_id"]:
+                self.connection.execute(
+                    "UPDATE internet_sources SET current_item_id=? WHERE id=?", (item_id, source["id"]),
+                )
+            if next_item and next_item["availability_status"] == "available":
+                required.append(next_item)
+        return required
 
     def _is_managed_incomplete(self, path: Path) -> bool:
         resolved = path.resolve(strict=False)
@@ -1211,18 +1470,35 @@ class PreparationService:
             ordered = self._ordered_episodes(channel)
             remaining = [item for item in ordered if not item["scheduled_aired_at"]]
             selected = remaining[: int(channel["prepare_ahead"]) + 1]
+        with self.connection:
+            if channel["playback_mode"] == "scheduled" and self.connection.execute(
+                """SELECT 1 FROM internet_sources
+                   WHERE channel_id=? AND ordering_mode='undated' AND enabled=1 LIMIT 1""",
+                (channel["id"],),
+            ).fetchone():
+                # The worker and Dashboard can queue at the same time. Read and
+                # reserve the held item in the same writer transaction as its job.
+                if not self.connection.in_transaction:
+                    self.connection.execute("BEGIN IMMEDIATE")
+                selected += self._queue_undated(int(channel["id"]))
+            return self._apply_queue(int(channel["id"]), selected, priority_base)
+
+    def _apply_queue(self, channel_id: int, selected: list[dict[str, object]], priority_base: int) -> int:
         required = {int(item["id"]) for item in selected}
         now = utc_now()
         obsolete = self.connection.execute(
-            """SELECT j.id,j.episode_id,j.state,j.temporary_path FROM internet_preparation_jobs j
+            """SELECT j.id,j.episode_id,j.state,j.temporary_path,e.retained,e.local_path,s.ordering_mode
+               FROM internet_preparation_jobs j
                JOIN remote_episodes e ON e.id=j.episode_id
                JOIN internet_sources s ON s.id=e.source_id
                WHERE s.channel_id=?""",
-            (int(channel["id"]),),
+            (channel_id,),
         ).fetchall()
         for job in obsolete:
             episode_id = int(job["episode_id"])
             if episode_id in required or job["state"] in {"ready", "completed", "awaiting_scan"}:
+                continue
+            if job["ordering_mode"] == "undated" and job["retained"] and job["local_path"]:
                 continue
             if job["state"] in {"downloading", "validating", "analyzing", "normalizing"}:
                 self.connection.execute(
@@ -1250,7 +1526,6 @@ class PreparationService:
                 (int(episode["id"]), priority_base + index, now, now),
             )
             queued += max(0, cursor.rowcount)
-        self.connection.commit()
         return queued
 
     def queue_all(self, tuned_channel: str | None = None) -> int:
@@ -1271,9 +1546,11 @@ class PreparationService:
         media_root = self.config.storage_root("media").resolve()
         changed = 0
         rows = self.connection.execute(
-            """SELECT j.id job_id,e.id episode_id,e.local_path
+            """SELECT j.id job_id,j.state,e.id episode_id,e.local_path,e.asset_id,s.ordering_mode
                FROM internet_preparation_jobs j JOIN remote_episodes e ON e.id=j.episode_id
-               WHERE j.state IN ('awaiting_scan','normalizing') AND e.retained=1"""
+               JOIN internet_sources s ON s.id=e.source_id
+               WHERE e.retained=1 AND (j.state IN ('awaiting_scan','normalizing')
+                 OR (s.ordering_mode='undated' AND j.state='review'))"""
         ).fetchall()
         for row in rows:
             path = Path(str(row["local_path"] or "")).resolve()
@@ -1284,35 +1561,41 @@ class PreparationService:
                 changed += 1
                 continue
             asset = self.connection.execute(
-                """SELECT a.*,n.analysis_status,n.proxy_status,n.detected_mode,n.proposed_mode,
-                          m.width,m.height,m.duration_seconds,m.display_aspect_ratio,m.sample_aspect_ratio
+                """SELECT a.*,n.analysis_status,n.proxy_status,n.detected_mode,n.override_mode,
+                          m.width,m.height,m.duration_seconds,m.display_aspect_ratio,m.sample_aspect_ratio,
+                          d.decision AS commercial_decision
                    FROM assets a JOIN asset_media_info m ON m.asset_id=a.id
                    LEFT JOIN normalization_profiles n ON n.asset_id=a.id
-                   WHERE a.source_relative_path=?""",
-                (relative,),
+                   JOIN storage_roots r ON r.id=a.source_root_id
+                   LEFT JOIN commercial_duration_reviews d ON d.asset_id=a.id
+                   WHERE (a.id=? OR a.source_relative_path=?) AND r.source_kind='managed' AND r.logical_name='media'
+                   ORDER BY a.id=? DESC LIMIT 1""",
+                (row["asset_id"], relative, row["asset_id"]),
             ).fetchone()
-            if asset is None:
+            if asset is None or not (media_root / asset["source_relative_path"]).is_file():
                 continue
-            self.connection.execute(
-                "UPDATE remote_episodes SET asset_id=?,updated_at=? WHERE id=?",
-                (int(asset["id"]), utc_now(), int(row["episode_id"])),
-            )
-            self.connection.execute(
-                "UPDATE assets SET enabled_for_scheduling=0 WHERE id=?",
-                (int(asset["id"]),),
-            )
-            self.connection.commit()
-            if asset["review_status"] != "ready" or asset["integrity_status"] != "ready":
-                self._job(int(row["job_id"]), "review", error="Downloaded episode needs library review")
-                changed += 1
+            actual_path = str((media_root / asset["source_relative_path"]).resolve())
+            if row["asset_id"] != asset["id"] or row["local_path"] != actual_path or asset["enabled_for_scheduling"]:
+                self.connection.execute(
+                    "UPDATE remote_episodes SET asset_id=?,local_path=?,updated_at=? WHERE id=?",
+                    (asset["id"], actual_path, utc_now(), row["episode_id"]),
+                )
+                self.connection.execute("UPDATE assets SET enabled_for_scheduling=0 WHERE id=?", (asset["id"],))
+                self.connection.commit()
+            if (asset["review_status"] != "ready" or asset["integrity_status"] != "ready"
+                    or asset["commercial_decision"] == "disabled"):
+                if row["state"] != "review":
+                    self._job(int(row["job_id"]), "review", error="Downloaded video needs library review")
+                    changed += 1
                 continue
             from retrotv.processing import enabled
             video_on = enabled(self.config, "normalization")
             if video_on and asset["analysis_status"] in {None, "pending", "analyzing", "error"}:
                 continue
             if video_on and asset["analysis_status"] == "review":
-                self._job(int(row["job_id"]), "review", error="Downloaded episode needs aspect review")
-                changed += 1
+                if row["state"] != "review":
+                    self._job(int(row["job_id"]), "review", error="Downloaded video needs aspect review")
+                    changed += 1
                 continue
             from retrotv.normalization import NormalizationService
 
@@ -1320,13 +1603,13 @@ class PreparationService:
             needs_conversion = normalizer.requires_conversion(asset)
             proxy_ready = (self.config.data.get("normalization", {}).get("output_policy") == "proxy" and asset["proxy_status"] == "ready")
             if needs_conversion and asset["proxy_status"] != "promoted" and not proxy_ready:
-                self._job(int(row["job_id"]), "normalizing")
+                if row["state"] != "normalizing":
+                    self._job(int(row["job_id"]), "normalizing")
                 continue
             self.connection.execute(
                 "UPDATE assets SET enabled_for_scheduling=1 WHERE id=?",
                 (int(asset["id"]),),
             )
-            self.connection.commit()
             self._job(int(row["job_id"]), "ready", completed=True)
             changed += 1
         return changed
@@ -1339,10 +1622,33 @@ class PreparationService:
         if keep:
             source_file = Path(str(row["source_relative_path"]))
             final = self.config.storage_root("media") / source_file.parent / filename
+            if row["ordering_mode"] == "undated":
+                original = PureWindowsPath(str(row["remote_filename"]))
+                name = _safe_component(original.stem, f"video-{row['episode_id']}") + original.suffix.lower()
+                if PureWindowsPath(name).is_reserved():
+                    name = f"Video - {name}"
+                media_root = self.config.storage_root("media").resolve()
+                if final.parent.resolve() != media_root / source_file.parent:
+                    raise InternetMediaError("The destination must be inside managed media")
+                final = self._unused_import_path(media_root / source_file.parent / name, row)
         else:
             final = self.cache_root / str(row["channel_slug"]) / f"{int(row['episode_id']):08d}-{filename}"
         temporary = final.with_name(final.name + ".partial")
         return temporary, final, keep
+
+    def _unused_import_path(self, path: Path, row) -> Path:
+        candidate = path
+        suffix = f" - Internet {row['episode_id']}"
+        number = 1
+        while os.path.lexists(candidate) or self.connection.execute(
+            """SELECT 1 FROM internet_preparation_jobs WHERE episode_id<>?
+               AND final_path=? COLLATE NOCASE LIMIT 1""",
+            (row["episode_id"], str(candidate)),
+        ).fetchone():
+            index = "" if number == 1 else f"-{number}"
+            candidate = path.with_name(f"{path.stem}{suffix}{index}{path.suffix}")
+            number += 1
+        return candidate
 
     def _probe_and_decode(self, path: Path):
         probe = probe_media(
@@ -1365,7 +1671,11 @@ class PreparationService:
 
     def _cancel_requested(self, job_id: int) -> bool:
         row = self.connection.execute(
-            "SELECT cancel_requested FROM internet_preparation_jobs WHERE id=?",
+            """SELECT j.cancel_requested OR s.enabled=0 OR (s.ordering_mode='undated' AND (
+                       s.current_item_id IS NOT e.id OR e.selected=0
+                       OR e.availability_status<>'available' OR e.metadata_status<>'ready'))
+               FROM internet_preparation_jobs j JOIN remote_episodes e ON e.id=j.episode_id
+               JOIN internet_sources s ON s.id=e.source_id WHERE j.id=?""",
             (job_id,),
         ).fetchone()
         return row is None or bool(row[0])
@@ -1440,21 +1750,30 @@ class PreparationService:
 
     def run_next(self) -> dict[str, object] | None:
         row = self.connection.execute(
-            """SELECT j.id job_id,j.episode_id,j.retry_count,e.*,s.source_relative_path,
+            """SELECT j.id job_id,j.episode_id,j.retry_count,e.*,s.source_relative_path,s.ordering_mode,
                       c.slug channel_slug,p.playback_mode,p.storage_mode
                FROM internet_preparation_jobs j JOIN remote_episodes e ON e.id=j.episode_id
                JOIN internet_sources s ON s.id=e.source_id JOIN channels c ON c.id=s.channel_id
                LEFT JOIN channel_playback_preferences p ON p.channel_id=c.id
                WHERE j.state IN ('queued','retry') AND j.cancel_requested=0 AND s.enabled=1
                  AND (j.retry_after IS NULL OR j.retry_after<=?)
+                 AND (s.ordering_mode='chronological' OR
+                     (s.current_item_id=e.id AND e.selected=1 AND e.metadata_status='ready'
+                      AND e.scheduled_aired_at IS NULL AND e.availability_status='available'
+                      AND p.playback_mode='scheduled' AND c.enabled=1))
                ORDER BY j.priority,j.created_at LIMIT 1""",
             (utc_now(),),
         ).fetchone()
         if row is None:
             return None
         job_id = int(row["job_id"])
+        undated = row["ordering_mode"] == "undated"
+        try:
+            temporary, final, keep = self._target_paths(row)
+        except InternetMediaError as exc:
+            self._job(job_id, "failed", error=str(exc))
+            return {"job_id": job_id, "state": "failed", "error": str(exc)}
         self._active_job_id = job_id
-        temporary, final, keep = self._target_paths(row)
         final.parent.mkdir(parents=True, exist_ok=True)
         expected = int(row["size_bytes"] or 0)
         cache = self.cache_status()
@@ -1471,6 +1790,7 @@ class PreparationService:
             self._active_job_id = None
             return {"job_id": job_id, "state": "paused_space"}
         try:
+            self.connection.execute("BEGIN IMMEDIATE")
             self._check_cancelled(job_id)
             self._job(job_id, "downloading", temporary_path=str(temporary), final_path=str(final), started=True)
             headers = {"User-Agent": "CRTV-Sim/0.9 Internet Media"}
@@ -1552,9 +1872,19 @@ class PreparationService:
                 temporary.unlink(missing_ok=True)
                 temporary = compatible
                 final = final.with_suffix(".mp4")
+                if undated:
+                    final = self._unused_import_path(final, row)
                 self._job(job_id, "validating", temporary_path=str(temporary), final_path=str(final))
+            if undated:
+                self.connection.execute("BEGIN IMMEDIATE")
             self._check_cancelled(job_id)
-            os.replace(temporary, final)
+            if not undated:
+                os.replace(temporary, final)
+            elif os.name == "nt":
+                os.rename(temporary, final)  # Windows rename fails if the destination exists.
+            else:
+                os.link(temporary, final)  # Publish atomically without replacing an existing file.
+                temporary.unlink()
             aspect_mode = None
             crop_json = None
             from retrotv.processing import enabled
@@ -1598,7 +1928,6 @@ class PreparationService:
                     int(row["episode_id"]),
                 ),
             )
-            self.connection.commit()
             self._job(job_id, state, completed=not keep)
             return {"job_id": job_id, "state": state, "path": str(final)}
         except PreparationCancelled as exc:
@@ -1678,7 +2007,10 @@ class PreparationService:
 
     def retry(self, job_id: int) -> None:
         cursor = self.connection.execute(
-            """UPDATE internet_preparation_jobs SET state='queued',retry_after=NULL,
+            """UPDATE internet_preparation_jobs SET state=CASE WHEN EXISTS (
+                   SELECT 1 FROM remote_episodes e JOIN internet_sources s ON s.id=e.source_id
+                   WHERE e.id=episode_id AND s.ordering_mode='undated' AND e.retained=1
+                     AND e.local_path IS NOT NULL) THEN 'awaiting_scan' ELSE 'queued' END,retry_after=NULL,
                  cancel_requested=0,error_detail=NULL,updated_at=? WHERE id=?
                AND state IN ('failed','retry','review','paused_space')""",
             (utc_now(), job_id),

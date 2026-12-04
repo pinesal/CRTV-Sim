@@ -3,6 +3,7 @@ import random
 import shutil
 import unittest
 import uuid
+from contextlib import contextmanager
 from collections import Counter
 from dataclasses import replace
 from datetime import date, datetime, timedelta
@@ -13,6 +14,7 @@ from retrotv.db import apply_migrations, connect_database, ensure_storage_root, 
 from retrotv.blocks import BlockService
 from retrotv.breakpoints import BreakpointAnalyzer
 from retrotv.bumper_cues import save_bumper_override
+from retrotv.process_control import ProcessCancelled
 from retrotv.scheduling import (
     BlockOpportunity,
     Candidate,
@@ -135,7 +137,7 @@ class SchedulingTests(unittest.TestCase):
             )
         )
 
-    def test_changing_a_later_selected_break_invalidates_schedule(self):
+    def test_changing_a_later_selected_break_preserves_schedule_seed(self):
         self.add_asset(1, media_type="episode", daypart="all-day",
                        duration=44 * 60, series="Hour Series")
         builder = ScheduleBuilder(self.connection, self.config)
@@ -144,14 +146,18 @@ class SchedulingTests(unittest.TestCase):
             "UPDATE asset_break_candidates SET offset_ms=2060000 WHERE asset_id=1 AND offset_ms=2070000"
         )
         self.connection.commit()
-        self.assertNotEqual(before, ScheduleBuilder(
+        self.assertEqual(before, ScheduleBuilder(
             self.connection, self.config)._configuration_fingerprint("fox"))
 
-    def test_quiet_pause_reanalysis_invalidates_generated_schedule(self):
+    def test_quiet_pause_reanalysis_preserves_generated_schedule(self):
         self.add_asset(1, media_type="episode", daypart="all-day", duration=23 * 60, series="Series")
+        self.add_asset(2, media_type="commercial", daypart="all-day", duration=30)
         target = date(2026, 7, 27)
         builder = ScheduleBuilder(self.connection, self.config)
         builder.generate_day("fox", target)
+        original = builder.active_generation("fox", target)
+        entries = [dict(row) for row in builder.entries(original["id"])]
+        seed = builder._seed("fox", target)
         self.assertTrue(builder.generation_is_current("fox", target))
         self.connection.execute(
             "UPDATE asset_break_analyses SET source_signature='1:1:breaks-v6',selected_method='quiet_pause' WHERE asset_id=1"
@@ -161,8 +167,59 @@ class SchedulingTests(unittest.TestCase):
             (json.dumps({"fallback":True,"silence":True,"silence_duration_ms":800}),),
         )
         self.connection.commit()
-        self.assertFalse(ScheduleBuilder(self.connection, self.config).generation_is_current("fox", target))
+        refreshed = ScheduleBuilder(self.connection, self.config)
+        self.assertTrue(refreshed.generation_is_current("fox", target))
+        self.assertEqual(refreshed._seed("fox", target), seed)
+        self.assertEqual([dict(row) for row in refreshed.entries(original["id"])], entries)
         self.assertEqual(BreakpointAnalyzer(self.connection, self.config).selected_offsets(1), [688000])
+        next_day = refreshed.generate_day("fox", target + timedelta(days=1))
+        program_rows = [row for row in refreshed.entries(next_day.generation_id) if row["is_program"]]
+        self.assertTrue(any(row["media_end_ms"] == 688000 for row in program_rows))
+
+    def test_legacy_schedule_adoption_preserves_entries_and_retains_later_invalidation(self):
+        self.add_asset(1, media_type="episode", daypart="all-day", duration=1380, series="Series")
+        builder = ScheduleBuilder(self.connection, self.config)
+        target = date(2026, 7, 27)
+        original = builder.generate_day("fox", target)
+        entries = [dict(row) for row in builder.entries(original.generation_id)]
+        self.connection.execute(
+            """UPDATE schedule_generations
+               SET lineup_fingerprint=NULL,configuration_fingerprint='legacy-with-old-cuts'
+               WHERE id=?""", (original.generation_id,))
+        self.connection.commit()
+        # A pending analysis update at upgrade must not reshuffle an old schedule.
+        self.connection.execute("UPDATE asset_break_candidates SET offset_ms=688000 WHERE asset_id=1")
+        self.connection.commit()
+        upgraded = ScheduleBuilder(self.connection, self.config)
+        self.assertTrue(upgraded.generation_is_current("fox", target))
+        self.assertEqual(upgraded.active_generation("fox", target)["id"], original.generation_id)
+        self.assertEqual(upgraded.active_generation("fox", target)["configuration_fingerprint"],
+                         "legacy-with-old-cuts")
+        self.assertEqual([dict(row) for row in upgraded.entries(original.generation_id)], entries)
+        self.add_asset(2, media_type="episode", daypart="all-day", duration=1380, series="Another Series")
+        self.assertFalse(ScheduleBuilder(self.connection, self.config).generation_is_current("fox", target))
+
+    def test_cancelled_refresh_cannot_publish_after_tv_starts(self):
+        self.add_asset(1, media_type="episode", daypart="all-day", duration=1380, series="Series")
+        builder = ScheduleBuilder(self.connection, self.config)
+        target = date(2026, 7, 27)
+        original = builder.generate_day("fox", target)
+        entries = [dict(row) for row in builder.entries(original.generation_id)]
+        cancelled = False
+
+        @contextmanager
+        def starting_tv():
+            nonlocal cancelled
+            cancelled = True
+            yield
+
+        with self.assertRaises(ProcessCancelled):
+            builder.generate_day("fox", target, cancelled=lambda: cancelled,
+                                 activation_lock=starting_tv())
+        self.assertEqual(builder.active_generation("fox", target)["id"], original.generation_id)
+        self.assertEqual([dict(row) for row in builder.entries(original.generation_id)], entries)
+        self.assertEqual(self.connection.execute(
+            "SELECT COUNT(*) FROM schedule_generations").fetchone()[0], 1)
 
     def add_asset(
         self,
@@ -2826,6 +2883,71 @@ class SchedulingTests(unittest.TestCase):
         self.assertNotEqual(active_future["id"], original_future.generation_id)
         self.assertNotEqual(active_sunday["id"], original_sunday.generation_id)
         self.assertEqual(morning_series(active_future["id"]), new_pattern)
+
+    def test_repeated_rerolls_shuffle_scoped_slots_and_preserve_episode_progress(self):
+        self.config.data["scheduling"]["dayparts"] = [
+            {"slug": "over-night", "start": "00:00", "end": "06:00"},
+            {"slug": "morning", "start": "06:00", "end": "12:00"},
+            {"slug": "afternoon", "start": "12:00", "end": "17:00"},
+            {"slug": "evening", "start": "17:00", "end": "20:00"},
+            {"slug": "night", "start": "20:00", "end": "00:00"},
+        ]
+        names = ("Bewitched", "F Troop", "Green Acres", "I Dream of Jeannie",
+                 "I Love Lucy", "Leave It to Beaver", "Mister Ed", "Taxi")
+        for index, series in enumerate(names):
+            for episode in range(1, 9):
+                self.add_asset(
+                    index * 10 + episode, media_type="episode", daypart="night",
+                    duration=20 * 60, series=series, channel="nickelodeon",
+                )
+        self.add_asset(
+            100, media_type="episode", daypart="daytime", duration=20 * 60,
+            series="Daytime Show", channel="nickelodeon",
+        )
+        self.connection.execute("DELETE FROM asset_eligibility WHERE asset_id=100")
+        self.connection.executemany(
+            """INSERT INTO asset_eligibility(asset_id,channel_slug,daypart_slug,eligibility_source)
+               VALUES (100,'nickelodeon',?,'channel_daypart_folder')""",
+            [(part,) for part in ("morning", "afternoon", "evening")],
+        )
+        self.connection.commit()
+        builder = ScheduleBuilder(self.connection, self.config)
+        builder.update_schedule_preferences("nickelodeon", recurring_enabled=True, unique_weekends=True)
+        preceding = date(2026, 11, 2)
+        target = preceding + timedelta(days=1)
+        future = target + timedelta(days=1)
+        builder.generate_day("nickelodeon", preceding)
+        original = builder.generate_day("nickelodeon", target)
+        builder.generate_day("nickelodeon", future)
+
+        def lineup(generation_id):
+            state = json.loads(self.connection.execute(
+                "SELECT state_json FROM recurring_lineup_snapshots WHERE generation_id=?",
+                (generation_id,),
+            ).fetchone()[0])
+            self.assertEqual(state["version"], 2)
+            return state["slots"]["weekday:night"]
+
+        def episodes(generation_id):
+            return {row["series_title"]: row["asset_id"]
+                    for row in builder.entries(generation_id, programs_only=True)
+                    if row["daypart_slug"] == "night"}
+
+        first, refreshed, locked = builder.reroll_day(
+            "nickelodeon", target, reroll_token="scoped-reroll-first",
+        )
+        second, _, _ = builder.reroll_day(
+            "nickelodeon", target, reroll_token="scoped-reroll-second",
+        )
+        self.assertEqual(refreshed, [future])
+        self.assertFalse(locked)
+        self.assertNotEqual(lineup(original.generation_id), lineup(first.generation_id))
+        self.assertNotEqual(lineup(first.generation_id), lineup(second.generation_id))
+        self.assertEqual(episodes(original.generation_id), episodes(second.generation_id))
+        inherited = builder.active_generation("nickelodeon", future)
+        self.assertEqual(lineup(inherited["id"]), lineup(second.generation_id))
+        repeated = builder.generate_day("nickelodeon", target, reroll_token="scoped-reroll-second")
+        self.assertEqual(lineup(repeated.generation_id), lineup(second.generation_id))
 
     def test_recurring_schedule_promotes_new_series_into_duplicate_slot(self):
         """A newly imported show cannot be permanently excluded by a full grid."""

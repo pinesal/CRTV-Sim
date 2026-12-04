@@ -64,9 +64,9 @@ other project documents describe the detailed technical design and operation.
 ## Requirements
 
 Windows users should download the portable beta from
-[GitHub Releases](https://github.com/pinesal/CRTV-Sim/releases/tag/v0.9.59).
+[GitHub Releases](https://github.com/pinesal/CRTV-Sim/releases/tag/v0.9.61).
 FFmpeg, FFprobe, mpv and Python are included; no developer setup is needed.
-**To use the program, download only `CRTV-Sim-0.9.59-Windows.zip`.**
+**To use the program, download only `CRTV-Sim-0.9.61-Windows.zip`.**
 The third-party sources, build inputs, checksums and GitHub's automatic source-code
 downloads are optional; none is required to install or run CRTV Sim. Checksums
 are available if you want to verify a download.
@@ -1470,19 +1470,45 @@ pre-feature database and settings, launches the verified previous build, and
 waits for its runtime health endpoint. Internet source files, retained media,
 and managed cache files are left in place for later review.
 
-## Seasonal recurring lineups (0.9.41)
+## Independent seasonal channel lineups
 
-During an active holiday, recurring channels using Boost or Replace place holiday
-episodes, shorts, and movies into a temporary recurring lineup before regular
-shows. Each holiday series gets one placement per folder scope; normal shows
-keep the remaining slots. Holiday episodes advance when scheduled, regardless
-of viewing, and their progress continues when the holiday returns next year.
-The regular lineup remains saved underneath and returns automatically afterward.
+Holiday Boost and Replace use a coordinated calendar for the entire configured
+season on recurring, random, and Content Only scheduled channels. Each channel
+gets deterministic variations in program order, dates, compatible dayparts, and
+clock times. Approximately 20% / 30% / 50% of program minutes fall in the season's
+three thirds, preserving early representation and natural episode order.
 
-The recurring-lineup panel shows holiday assignments, waiting series, regular
-fallback slots, and the normal lineup's return date. Fixed specials and full
-blocks retain priority. Non-recurring schedules, holiday advertising, and
-Decorate mode retain their existing behavior.
+Proposals are allocated in rounds across channels. Within seasonal and scope
+requirements, the planner prefers no overlapping broadcasts of the same physical
+video, then different broadcast dates, balanced channel load, and seeded date/time
+preferences. Shadows use their target asset's identity. Reservations include the
+whole program package and commercial allowance, even across midnight. Collision
+avoidance is a preference: every eligible channel can still air a program when
+capacity forces overlap. The seasonal calendar reports the active revision,
+upcoming dates and times, deferrals, and unavoidable overlaps. Fixed weekly
+specials, full blocks, IPTV ownership, and matching regular-series slots retain
+their scheduling priority; normal programming fills remaining capacity.
+
+Migration `043_holiday_network_plans.sql` stores coordinated plans in
+`holiday_network_plans`. JSON state contains participating channels, input
+fingerprints, annual reset tokens, per-channel calendars, package reservations,
+and rollout cutoffs. `holiday_network.py` coordinates planning; `holiday_pacing.py`
+retains pacing and short-episode packaging. Publication uses a transaction and
+rechecks dependencies; cancellation retains the previous plan. Daily generations
+and manual rerolls share the coordinator and per-database scheduling lock.
+Schedule activation also checks the plan's inputs before committing.
+Seasonal projections in `holiday_network_progress` bridge older locked snapshots
+and survive normal history pruning, so neither can repeat the upgrade reset.
+
+On this policy upgrade, affected holiday progress resets once; previously aired
+holiday videos can replay. Regular and weekly-special progress remains intact.
+Readiness activates replacement unlocked schedules chronologically from today
+while TV is stopped, retaining today's elapsed timeline through a complete
+program-package boundary. Starting TV cancels remaining activation. Subsequent
+refreshes preserve valid assignments and reconcile remaining capacity. Historical
+and locked schedules are preserved. See [Holiday buildup](docs/GETTING_STARTED.md#holiday-buildup)
+for user-facing details. At Your Pace, Decorate, and holiday advertising retain
+their existing behavior.
 
 ## Filename clues, Breeze Blue, and graphic variations (0.9.40)
 

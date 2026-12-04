@@ -8,6 +8,7 @@ that eligibility so one broad placement does not claim every daypart.
 from __future__ import annotations
 
 import hashlib
+import random
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
@@ -43,12 +44,14 @@ def allocate_recurring_scopes(
     slot_spans: dict[str, int] | None = None,
     clock_slot_minutes: int = 30,
     reset_completed_runs: bool = True,
+    slot_rng: random.Random | None = None,
 ) -> tuple[dict[str, dict[str, str]], dict[str, list[dict[str, object]]]]:
     """Place each folder scope once, then use balanced repeats for shortages.
 
     Every exact daypart folder is a separate placement. A daytime or all-day
     folder may claim one compatible daypart. A second folder for the same show
     may claim another, but never a second primary position in the same daypart.
+    Explicit rerolls can randomize compatible slots while keeping placement priority.
     """
     available = {
         daypart: sorted(keys, key=int)
@@ -128,7 +131,7 @@ def allocate_recurring_scopes(
             if previous_slots.get(daypart, {}).get(key) == placement.series
         ]
         empty = [key for key in free if key not in previous_slots.get(daypart, {})]
-        key = (same or empty or free)[0]
+        key = slot_rng.choice(free) if slot_rng is not None else (same or empty or free)[0]
         plan[daypart][key] = placement.series
         occupied[daypart].update(str(int(key) + index * clock_slot_minutes) for index in range(span))
         primary.add((placement.series, daypart))

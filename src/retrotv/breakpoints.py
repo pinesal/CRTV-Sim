@@ -51,7 +51,7 @@ class BreakpointResult:
 class BreakpointAnalyzer:
     """Find and record every intended act break across a program."""
 
-    ANALYSIS_VERSION = 8
+    ANALYSIS_VERSION = 9
     CHUNK_MS = 480_000
     CHUNK_OVERLAP_MS = 16_000
     NOISY_BLACK_PIXEL_THRESHOLD = 0.15
@@ -196,7 +196,7 @@ class BreakpointAnalyzer:
             return []
         base_signature = f"{row['file_size']}:{row['modified_ns']}"
         # Recorded layouts/cuts stay usable while their policy is refreshed.
-        if not re.fullmatch(re.escape(base_signature) + r':breaks-v[5678](?::[0-9a-f]+)?', row['source_signature']):
+        if not re.fullmatch(re.escape(base_signature) + r':breaks-v[5-9](?::[0-9a-f]+)?', row['source_signature']):
             return []
         selected = self.connection.execute(
             """

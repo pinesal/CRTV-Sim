@@ -6,7 +6,7 @@ import unittest
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch, sentinel
+from unittest.mock import Mock, patch, sentinel
 
 from retrotv.config import AppConfig
 from retrotv.channel_management import ChannelDeletionService
@@ -24,6 +24,7 @@ from retrotv.playback import PlaybackController, PlaybackError, Player, Schedule
 from retrotv.probe import DecodeResult, ProbeResult
 from retrotv.restore_point import RestorePointService
 from retrotv.scanner import LibraryScanner
+from retrotv.scheduling import PLACEMENT_CTE
 
 
 class FixtureCatalog:
@@ -381,6 +382,65 @@ class InternetMediaTests(unittest.TestCase):
         service.sync_source_files()
         self.assertEqual(self.connection.execute("SELECT enabled FROM internet_sources WHERE id=?", (detail["id"],)).fetchone()[0], 0)
 
+    def test_disable_repairs_sidecar_without_waiting_for_queue_and_remove_preserves_media(self):
+        url = "https://video.example/movies.mp4"
+        items = [episode("one", "1998-01-05")]
+        service = self.service({url: items})
+        service.configure_channel({"display_name": "Monday Night Wars", "playback_mode": "scheduled"})
+        source = self.add(service, url, "Movies", items)
+        other = self.add(service, url, "Other", items)
+        source_file = self.media / source["source_relative_path"]
+        movie = source_file.with_name("one.mp4")
+        movie.write_bytes(b"finished movie")
+        preparation = PreparationService(self.connection, self.config)
+        preparation.queue_channel("monday-night-wars")
+        item_id = source["episodes"][0]["id"]
+        with self.assertRaisesRegex(ValueError, "Disable the source"):
+            service.remove_source(source["id"], expected_key=source["source_key"])
+
+        self.connection.execute("UPDATE internet_preparation_jobs SET state='downloading' WHERE episode_id=?", (item_id,))
+        self.connection.commit()
+        source_file.write_text("{broken", encoding="utf-8")
+        with patch.object(PreparationService, "queue_channel", side_effect=AssertionError("Disable must return promptly")):
+            service.disable_source(source["id"])
+        self.assertFalse(service.source_detail(source["id"])["enabled"])
+        self.assertFalse(json.loads(source_file.read_text(encoding="utf-8"))["enabled"])
+        self.assertEqual(self.connection.execute(
+            "SELECT cancel_requested FROM internet_preparation_jobs WHERE episode_id=?", (item_id,),
+        ).fetchone()[0], 1)
+        with self.assertRaisesRegex(ValueError, "stopping a download"):
+            service.remove_source(source["id"], expected_key=source["source_key"])
+        self.assertEqual(preparation.recover_interrupted(), 1)
+        with self.assertRaisesRegex(ValueError, "source changed"):
+            service.remove_source(source["id"], expected_key="stale-key")
+        preview = service.preview_source
+
+        def remove_during_catalog_request(*args, **kwargs):
+            if args[1] == "Movies":
+                service.remove_source(source["id"], expected_key=source["source_key"])
+            return preview(*args, **kwargs)
+
+        with patch.object(service, "preview_source", side_effect=remove_during_catalog_request):
+            self.assertEqual(service.sync_source_files()["created"], 0)
+        self.assertFalse(source_file.exists())
+        self.assertEqual(movie.read_bytes(), b"finished movie")
+        self.assertEqual(service.sync_source_files()["created"], 0)
+        self.assertEqual([item["id"] for item in service.overview()["sources"]], [other["id"]])
+        self.assertEqual(len(service.channels()), 1)
+        self.assertIsNone(self.connection.execute("SELECT id FROM remote_episodes WHERE id=?", (item_id,)).fetchone())
+
+    def test_disable_rolls_back_if_source_file_cannot_be_saved(self):
+        url = "https://video.example/episode.mp4"
+        items = [episode("one", "1998-01-05")]
+        service = self.service({url: items})
+        self.create_channel(service)
+        source = self.add(service, url, "Raw", items)
+        with patch("retrotv.internet_media.os.replace", side_effect=PermissionError("Source file is locked")):
+            with self.assertRaisesRegex(PermissionError, "Source file is locked"):
+                service.disable_source(source["id"])
+        self.assertTrue(service.source_detail(source["id"])["enabled"])
+        self.assertEqual(list(self.media.rglob("*.tmp")), [])
+
     def test_save_space_cleanup_only_deletes_completed_managed_cache(self):
         item = episode("one", "1998-01-05")
         url = "https://video.example/raw.mp4"
@@ -597,6 +657,191 @@ class InternetMediaTests(unittest.TestCase):
                JOIN remote_episodes e ON e.id=j.episode_id WHERE e.stable_key='three'"""
         ).fetchone()
         self.assertEqual(third["state"], "queued")
+
+    def test_undated_sources_keep_independent_queue_slots_and_sidecar_settings(self):
+        movies_url = "https://video.example/movies.mp4"
+        other_url = "https://video.example/other.mp4"
+        movies = [
+            {**episode("movie10", "1998-01-01"), "display_title": "Movie 10"},
+            {**episode("movie2", "1998-01-01"), "display_title": "Movie 2"},
+            episode("movie3", None),
+        ]
+        service = self.service({movies_url: movies, other_url: [episode("other", None)]})
+        self.config.data["scheduling"] = {"dayparts": [{"slug": "Late Night"}]}
+        service.configure_channel({"display_name": "HBO", "playback_mode": "scheduled"})
+        payload = {"channel": "hbo", "ordering_mode": "undated", "media_type": "movies",
+                   "daypart_slug": "late-night", "url": movies_url, "selected_keys": ["movie10", "movie2"]}
+        movie_source = service.add_source(payload)
+        self.assertEqual(len(movie_source["episodes"]), 3)  # Matching dates are not identities.
+        self.assertTrue(all(item["metadata_status"] == "ready" for item in movie_source["episodes"]))
+        self.assertEqual(Path(movie_source["source_relative_path"]).parent.as_posix(), "hbo/late-night/movies")
+        with self.assertRaisesRegex(ValueError, "Show name"):
+            service.add_source({**payload, "url": other_url, "media_type": "episodes"})
+        episode_source = service.add_source({
+            **payload, "url": other_url, "show_title": "A Show", "media_type": "episodes",
+            "daypart_slug": "daytime", "selected_keys": ["other"],
+        })
+        self.assertEqual(Path(episode_source["source_relative_path"]).parent.as_posix(),
+                         "hbo/daytime/episodes/A Show")
+        preparation = PreparationService(self.connection, self.config)
+        preparation.queue_channel("hbo")
+        detail = service.source_detail(movie_source["id"])
+        first, second = [item for item in detail["episodes"] if item["selected"]]
+        self.assertEqual(first["stable_key"], "movie2")
+        self.assertEqual(detail["current_item_id"], first["id"])
+        self.assertEqual(second["preparation_state"], "cataloged")
+        self.assertEqual(service.source_detail(episode_source["id"])["episodes"][0]["preparation_state"], "queued")
+        service.update_episode(second["id"], {"manual_order": -1})
+        self.assertEqual(service.sync_source_files()["errors"], 0)
+        with connect_database(self.config.database_path) as restarted:
+            PreparationService(restarted, self.config).queue_channel("hbo")
+            detail = InternetMediaService(restarted, self.config).source_detail(movie_source["id"])
+        self.assertEqual(detail["current_item_id"], first["id"])
+        self.assertEqual(detail["episodes"][0]["manual_order"], -1)
+        movies.remove(next(item for item in movies if item["stable_key"] == "movie2"))
+        service.refresh_source(movie_source["id"])
+        preparation.queue_channel("hbo")
+        self.assertEqual(service.source_detail(movie_source["id"])["current_item_id"], first["id"])
+        service.update_episode(first["id"], {"excluded": True})
+        self.assertEqual(service.source_detail(movie_source["id"])["current_item_id"], second["id"])
+        with self.assertRaisesRegex(ValueError, "Disable undated sources"):
+            service.configure_channel({"display_name": "HBO", "playback_mode": "watch_at_your_pace"})
+        service.disable_source(movie_source["id"])
+        service.disable_source(episode_source["id"])
+        service.configure_channel({"display_name": "HBO", "playback_mode": "watch_at_your_pace"})
+        with self.assertRaisesRegex(ValueError, "scheduled programming channel"):
+            service.add_source(payload)
+        self.assertEqual(WatchProgressService(self.connection, self.config).playlist("hbo"), [])
+
+    def test_undated_downloads_keep_local_files_and_wait_for_normalization(self):
+        url = "https://video.example/movie.mp4"
+        service = self.service({url: [episode("movie", None)]})
+        service.configure_channel({"display_name": "HBO", "playback_mode": "scheduled"})
+        source = service.add_source({
+            "channel": "hbo", "url": url, "ordering_mode": "undated",
+            "media_type": "movies", "selected_keys": ["movie"],
+        })
+        existing = self.media / "hbo/all-day/movies/movie.mp4"
+        existing.write_bytes(b"local copy")
+        preparation = PreparationService(self.connection, self.config)
+        preparation.queue_channel("hbo")
+        probe = ProbeResult(True, {"duration_seconds": 3600.0, "width": 1280, "height": 720})
+        with (
+            patch("retrotv.internet_media.urllib.request.urlopen", return_value=FakeResponse(b"test")),
+            patch.object(preparation, "_probe_and_decode", return_value=probe),
+        ):
+            result = preparation.run_next()
+        self.assertEqual(result["state"], "awaiting_scan")
+        imported = Path(result["path"])
+        self.assertEqual(imported.parent, existing.parent)
+        self.assertNotEqual(imported, existing)
+        self.assertEqual(existing.read_bytes(), b"local copy")
+        self.assertEqual(imported.read_bytes(), b"test")
+        inspector = Mock()
+        inspector.probe.return_value = probe
+        inspector.sample.return_value = DecodeResult(True)
+        inspector.fingerprint.side_effect = lambda path: (hashlib.sha256(path.read_bytes()).hexdigest(), "sha256")
+        LibraryScanner(self.connection, self.config, inspector=inspector).scan()
+        self.assertEqual(preparation.reconcile_retained(), 0)
+        item = service.source_detail(source["id"])["episodes"][0]
+        asset_id = item["asset_id"]
+        self.assertEqual(self.connection.execute(
+            "SELECT enabled_for_scheduling FROM assets WHERE id=?", (asset_id,),
+        ).fetchone()[0], 0)
+        self.connection.execute("UPDATE assets SET enabled_for_scheduling=1 WHERE id=?", (asset_id,))
+        self.assertIsNone(self.connection.execute(
+            PLACEMENT_CTE + "SELECT asset_id FROM placements WHERE asset_id=?", (asset_id,),
+        ).fetchone())  # A library review action cannot bypass preparation.
+        self.connection.execute(
+            """UPDATE normalization_profiles SET analysis_status='analyzed',detected_mode='native_4_3'
+               WHERE asset_id=?""", (asset_id,),
+        )
+        self.connection.commit()
+        self.assertEqual(preparation.reconcile_retained(), 0)
+        self.assertEqual(service.source_detail(source["id"])["episodes"][0]["preparation_state"], "normalizing")
+        service.disable_source(source["id"])
+        self.assertEqual(preparation.recover_interrupted(), 0)
+        self.connection.execute(
+            "UPDATE normalization_profiles SET proxy_status='promoted' WHERE asset_id=?", (asset_id,),
+        )
+        self.connection.commit()
+        self.assertEqual(preparation.reconcile_retained(), 1)
+        self.assertEqual(imported.read_bytes(), b"test")
+        self.assertEqual(self.connection.execute(
+            "SELECT enabled_for_scheduling FROM assets WHERE id=?", (asset_id,),
+        ).fetchone()[0], 1)
+        self.assertIsNotNone(self.connection.execute(
+            PLACEMENT_CTE + "SELECT asset_id FROM placements WHERE asset_id=?", (asset_id,),
+        ).fetchone())
+
+    def test_undated_advance_requires_active_full_airing_and_accepts_supporting_inserts(self):
+        movie_url = "https://video.example/movies.mp4"
+        filler_url = "https://video.example/filler.mp4"
+        items = [episode("one", None), episode("two", None)]
+        service = self.service({movie_url: items, filler_url: items})
+        channel = service.configure_channel({"display_name": "HBO", "playback_mode": "scheduled"})
+        other = service.configure_channel({"display_name": "Other", "playback_mode": "scheduled"})
+        payload = {"channel": "hbo", "ordering_mode": "undated", "selected_keys": ["one", "two"]}
+        movies = service.add_source({**payload, "url": movie_url, "media_type": "movies"})
+        filler = service.add_source({**payload, "url": filler_url, "media_type": "filler"})
+        preparation = PreparationService(self.connection, self.config)
+        preparation.queue_channel("hbo")
+        first_movie, second_movie = movies["episodes"]
+        first_filler, second_filler = filler["episodes"]
+        now = datetime.now(UTC)
+        root_id = ensure_storage_root(self.connection, "media")
+        assets = {}
+        for media_type, item in (("movie", first_movie), ("filler", first_filler)):
+            asset_id = self.connection.execute(
+                """INSERT INTO assets(source_root_id,source_relative_path,original_filename,file_size,
+                       modified_ns,media_type,first_seen_at,last_seen_at,enabled_for_scheduling)
+                   VALUES (?,?,?,?,?,?,?,?,1)""",
+                (root_id, media_type + "/one.mp4", "one.mp4", 4, 1, media_type, now.isoformat(), now.isoformat()),
+            ).lastrowid
+            self.connection.execute("INSERT INTO asset_media_info(asset_id,duration_seconds) VALUES (?,60)", (asset_id,))
+            self.connection.execute("UPDATE remote_episodes SET asset_id=?,retained=1 WHERE id=?", (asset_id, item["id"]))
+            self.connection.execute("UPDATE internet_preparation_jobs SET state='ready' WHERE episode_id=?", (item["id"],))
+            assets[media_type] = asset_id
+
+        def generation(channel_id, status, validation="valid", day_offset=0):
+            return self.connection.execute(
+                """INSERT INTO schedule_generations(channel_id,schedule_date,seed,configuration_fingerprint,
+                       status,validation_status,generated_at,locked) VALUES (?,?,'test','test',?,?,?,1)""",
+                (channel_id, (now.date() + timedelta(days=day_offset)).isoformat(), status, validation, now.isoformat()),
+            ).lastrowid
+
+        def entry(generation_id, channel_id, kind, position, first, last, group=1):
+            start = now - timedelta(minutes=10 - position)
+            self.connection.execute(
+                """INSERT INTO schedule_entries(generation_id,channel_id,asset_id,starts_at,ends_at,
+                       media_start_ms,media_end_ms,entry_type,title,daypart_slug,sequence_position,
+                       programming_block_id,is_program) VALUES (?,?,?,?,?,?,?,?,?,'all-day',?,?,?)""",
+                (generation_id, channel_id, assets[kind], start.isoformat(),
+                 (start + timedelta(milliseconds=last-first)).isoformat(),
+                 first, last, kind, "One", position, group, int(kind == "movie")),
+            )
+        old = generation(channel["id"], "superseded")
+        invalid = generation(channel["id"], "active", "invalid", -1)
+        wrong_channel = generation(other["id"], "active")
+        active = generation(channel["id"], "active")
+        activated_late = generation(channel["id"], "active", day_offset=-2)
+        self.connection.execute("UPDATE schedule_generations SET activated_at=? WHERE id=?",
+                                (now.isoformat(), activated_late))
+        for generation_id, channel_id in ((old, channel["id"]), (invalid, channel["id"]),
+                                          (wrong_channel, other["id"]), (activated_late, channel["id"])):
+            entry(generation_id, channel_id, "movie", 0, 0, 60000)
+        entry(active, channel["id"], "movie", 0, 0, 30000)
+        entry(active, channel["id"], "movie", 1, 30000, 60000, group=2)
+        entry(active, channel["id"], "filler", 2, 0, 8000)
+        self.connection.commit()
+        preparation.queue_channel("hbo")
+        self.assertEqual(service.source_detail(movies["id"])["current_item_id"], first_movie["id"])
+        self.assertEqual(service.source_detail(filler["id"])["current_item_id"], second_filler["id"])
+        entry(active, channel["id"], "movie", 3, 30000, 60000)
+        self.connection.commit()
+        preparation.queue_channel("hbo")
+        self.assertEqual(service.source_detail(movies["id"])["current_item_id"], second_movie["id"])
+        self.assertEqual(service.source_detail(movies["id"])["episodes"][0]["preparation_state"], "ready")
 
     def test_switching_scheduled_channel_to_watch_mode_cancels_stale_queue(self):
         items = [episode("one", "1998-01-05"), episode("two", "1998-01-12")]

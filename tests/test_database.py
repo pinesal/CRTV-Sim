@@ -62,6 +62,9 @@ class DatabaseTests(unittest.TestCase):
                         "038_iptv_presentation.sql",
                         "039_break_target_layout.sql",
                         "040_channel_management.sql",
+                        "041_schedule_lineup_fingerprint.sql",
+                        "042_undated_internet_media.sql",
+                        "043_holiday_network_plans.sql",
                     ],
                 )
                 self.assertEqual(

@@ -5,11 +5,12 @@ import uuid
 import hashlib
 import json
 from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from retrotv.config import AppConfig
 from retrotv.database_backup import DatabaseBackupService
@@ -20,10 +21,68 @@ from retrotv.db import (
     utc_now,
 )
 from retrotv.runtime import ApplicationRuntime
+from retrotv.playback import MpvIpcPlayer
 from retrotv.web import make_handler
 
 
 class ApplicationRuntimeTests(unittest.TestCase):
+    def test_dashboard_remote_uses_shared_channel_history_and_player_volume(self):
+        runtime = ApplicationRuntime(self.config)
+        player = Mock(spec=MpvIpcPlayer)
+        runtime.controller = SimpleNamespace(current=None, player=player, request_tune=Mock())
+        runtime.playback_thread = SimpleNamespace(is_alive=lambda: True)
+        runtime.tv_state = "playing"
+        runtime.requested_channel = "fox"
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.config, runtime))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        url = f"http://127.0.0.1:{server.server_port}/api/runtime/remote"
+
+        def press(action):
+            request = Request(url, data=json.dumps({"action": action}).encode(),
+                              headers={"Content-Type": "application/json"})
+            with urlopen(request, timeout=5) as response:
+                self.assertTrue(json.load(response)["ok"])
+
+        press("channel-up")
+        self.assertEqual(runtime.requested_channel, "nickelodeon")
+        runtime._handle_player_action("channel-down")
+        press("last-channel")
+        self.assertEqual(runtime.requested_channel, "nickelodeon")
+        press("guide")
+        self.assertEqual(runtime.requested_channel, "__guide__")
+        press("volume-up")
+        press("volume-down")
+        press("mute")
+        self.assertEqual([call.args[0] for call in player.adjust_volume.call_args_list], [5, -5])
+        player.toggle_mute.assert_called_once()
+        with self.assertRaises(HTTPError) as invalid:
+            press("quit")
+        self.assertEqual(invalid.exception.code, 400)
+        runtime.tv_state = "stopped"
+        with self.assertRaises(HTTPError) as stopped:
+            press("volume-up")
+        self.assertEqual(stopped.exception.code, 400)
+        runtime.tv_state = "starting"
+        runtime.controller = None
+        with self.assertRaises(HTTPError) as starting:
+            press("channel-up")
+        self.assertEqual(starting.exception.code, 400)
+        self.assertIn("TV is still starting", json.load(starting.exception)["error"])
+
+    def test_starting_tv_cancels_maintenance_before_player_starts(self):
+        runtime = ApplicationRuntime(self.config)
+        with patch("retrotv.runtime.threading.Thread") as thread:
+            def start():
+                self.assertTrue(runtime.maintenance_cancel_event.is_set())
+            thread.return_value.start.side_effect = start
+            runtime.start_tv("fox", qualifying_activity=False)
+        self.assertEqual(runtime.tv_state, "starting")
+        thread.return_value.start.assert_called_once()
+
     def test_dashboard_re_review_api_forwards_selected_asset(self):
         runtime = ApplicationRuntime(self.config)
         server = ThreadingHTTPServer(("127.0.0.1",0), make_handler(self.config, runtime))

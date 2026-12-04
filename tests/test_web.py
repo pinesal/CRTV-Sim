@@ -300,6 +300,99 @@ class WebLibraryTests(unittest.TestCase):
         self.assertIn("acknowledge_rescan", INTERNET_MEDIA_HTML)
         self.assertIn("deletion-preview", INTERNET_MEDIA_HTML)
 
+    @unittest.skipUnless(shutil.which("node"), "Node required for Dashboard behavior check")
+    def test_undated_sources_hide_dates_and_polling_keeps_unsaved_edits(self):
+        source = INTERNET_MEDIA_HTML
+        renderer = source[source.index("function episodeFieldValue"):source.index("function render(background)")]
+        renderer += source[source.index("function undatedProgress"):source.index("let overviewRequest")]
+        script = r'''
+          const assert=require('assert');
+          const esc=String;
+          const mediaNames={movies:'Movies'};
+          const date={id:'date-1',type:'date',value:'2026-10-24',defaultValue:''};
+          const order={id:'order-1',type:'number',value:'4',defaultValue:'0'};
+          let inputs=[date,order];
+          const sources={
+            markup:'original',
+            contains(element){return inputs.includes(element)},
+            querySelectorAll(){return inputs},
+            set innerHTML(value){
+              this.markup=value;
+              inputs=[{...date,value:''},{...order,value:'0'}];
+            }
+          };
+          const document={activeElement:date};
+          const $=id=>id==='sources'?sources:inputs.find(input=>input.id===id);
+        ''' + renderer + r'''
+          const item={id:1,display_title:'A Movie',selected:true,manual_order:0,
+            metadata_status:'ready',availability_status:'available',preparation_state:'ready',local_path:'movie.mp4'};
+          const source={id:1,show_title:'Movies',ordering_mode:'undated',media_type:'movies',
+            channel_slug:'hbo',channel_name:'HBO',daypart_slug:'all-day',enabled:true,episodes:[item]};
+          const undated=renderSource(source);
+          assert.match(undated,/Queue order/);
+          assert.match(undated,/Waiting for first airing/);
+          assert.doesNotMatch(undated,/type="date"|Tie order|Start here/);
+          item.scheduled_aired_at='2026-10-24T10:00:00Z';
+          assert.match(renderSource(source),/Aired · kept in library/);
+          const dated=renderSource({...source,ordering_mode:'chronological'});
+          assert.match(dated,/type="date"|Tie order/);
+          renderSources(dated,true);
+          assert.strictEqual(sources.markup,'original');
+          document.activeElement=null;
+          renderSources(dated,true);
+          assert.strictEqual($('date-1').value,'2026-10-24');
+          assert.strictEqual($('order-1').value,'4');
+        '''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True,
+                                encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for Dashboard behavior check")
+    def test_internet_source_actions_show_pending_success_and_errors(self):
+        start = INTERNET_MEDIA_HTML.index("async function changeSource(")
+        end = INTERNET_MEDIA_HTML.index("async function updateEpisode(", start)
+        script = r'''
+          const assert=require('assert');
+          const pendingSourceActions=new Set();
+          const state={sources:[{id:1,source_key:'test-key',show_title:'HBO Movies',enabled:true}]};
+          const fields={'source-action-1':{},'source-action-message':{}};
+          const $=id=>fields[id];
+          const renderSource=source=>String(source.enabled);
+          let markup,reply;
+          const renderSources=value=>{markup=value};
+          const load=async()=>{};
+          const confirm=()=>true;
+          const post=(url,payload)=>{
+            assert.match(url,/^\/api\/internet-media\/sources\/1\/(disable|remove)$/);
+            assert.strictEqual(payload.source_key,'test-key');
+            return new Promise((resolve,reject)=>reply={resolve,reject});
+          };
+        ''' + INTERNET_MEDIA_HTML[start:end] + r'''
+          (async()=>{
+            const button={disabled:false};
+            const disabling=changeSource(button,1,'disable');
+            assert.ok(button.disabled);
+            assert.match($('source-action-1').textContent,/Disabling/);
+            reply.resolve({});
+            await disabling;
+            assert.strictEqual(markup,'false');
+            assert.match($('source-action-1').textContent,/HBO Movies disabled/);
+            const blocked=changeSource(button,1,'remove');
+            reply.reject(Error('Download still stopping'));
+            await blocked;
+            assert.strictEqual($('source-action-1').textContent,'Download still stopping');
+            assert.strictEqual(state.sources.length,1);
+            const removing=changeSource(button,1,'remove');
+            reply.resolve({});
+            await removing;
+            assert.strictEqual(state.sources.length,0);
+            assert.match($('source-action-message').textContent,/HBO Movies removed/);
+          })().catch(error=>{console.error(error);process.exitCode=1});
+        '''
+        result = subprocess.run(["node", "-e", script], capture_output=True, text=True,
+                                encoding="utf-8", timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_server_binds_before_runtime_start_callback(self):
         callback = Mock()
         with patch("retrotv.web.ThreadingHTTPServer", side_effect=OSError("busy")):

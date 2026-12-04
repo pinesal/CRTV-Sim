@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from datetime import date, timedelta
 
 
-PACING_REVISION = 1
+PACING_REVISION = 2
 PHASE_WEIGHTS = (0.2, 0.3, 0.5)
 
 
@@ -22,9 +22,34 @@ def package_ids(item):
     return [int(value) for value in item.get("asset_ids", [item["asset_id"]])]
 
 
-def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
+def reconcile_catalog(saved, catalog, episode_key):
+    """Keep physical identities through a title/folder metadata correction."""
+    by_asset = {asset: series for series, items in catalog.items() for asset in items}
+    calendar = defaultdict(list)
+    for series, entries in saved.get("calendar", {}).items():
+        for item in entries:
+            calendar[by_asset.get(item["asset_id"], series)].append(item)
+    saved["calendar"] = dict(calendar)
+    progress = saved.setdefault("progress", {})
+    known = {int(asset) for row in progress.values() for asset in row.get("seen_asset_ids", [])}
+    for series, items in catalog.items():
+        row = progress.setdefault(series, {"last_asset_id": None, "seen_asset_ids": []})
+        row["seen_asset_ids"] = sorted(set(row.get("seen_asset_ids", [])) | (known & items.keys()))
+        matching = set(row["seen_asset_ids"]) & items.keys()
+        if row.get("last_asset_id") not in items and matching:
+            row["last_asset_id"] = max(matching, key=lambda asset: episode_key(items[asset].source_relative_path))
+        saved.setdefault("completed", {})[series] = bool(items and items.keys() <= set(row["seen_asset_ids"]))
+
+
+def prepare_calendar(*args, **kwargs):
+    for _ in calendar_assignments(*args, **kwargs):
+        pass
+
+
+def calendar_assignments(saved, candidates, today, start, end, *, episode_key,
                      target_ms, slot_ms, pairing, content_only, options,
-                     reservations, identity):
+                     reservations, identity, variety=False, shared=None,
+                     channel=None, cancelled=None, placement_priority=None):
     """Reconcile a channel's calendar, preserving established future targets.
 
     options(series, package, day) returns (daypart, clock-minute, footprint-ms)
@@ -37,6 +62,7 @@ def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
         for item in pool:
             catalog[item.series][item.asset_id] = item
             parts[item.asset_id].add(part)
+    reconcile_catalog(saved, catalog, episode_key)
     signature = [PACING_REVISION, start.isoformat(), end.isoformat(),
                  target_ms, slot_ms, pairing, content_only]
     replan = saved.get("pacing_signature") != signature
@@ -83,10 +109,15 @@ def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
         part_load[(series, item["daypart"])] += 1
         phase_minutes[phase_for(date.fromisoformat(item["target_date"]), start, end)] += item["duration_ms"]
         fixed_count += 1
+        if shared is not None:
+            shared.reserve(channel, item, start)
 
     pending = defaultdict(list)
     kept = defaultdict(list)
     for series in sorted(catalog):
+        if cancelled is not None and cancelled():
+            from retrotv.process_control import ProcessCancelled
+            raise ProcessCancelled("Holiday planning deferred")
         items = catalog[series]
         row = progress.setdefault(series, {"last_asset_id": None, "seen_asset_ids": []})
         seen = {int(value) for value in row.get("seen_asset_ids", [])}
@@ -112,6 +143,8 @@ def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
                 choice = next((choice for choice in choices if choice[0] == item.get("daypart")
                                and choice[1] == item.get("slot", choice[1])
                                and fits(day, *choice)), None)
+                if choice and shared is not None and shared.fixed_overlap(channel, item, day, choice[1], choice[2]):
+                    choice = None
                 if item.get("protected"):
                     choice = (item["daypart"], item["slot"], item["footprint_ms"])
                 if choice and (series, target) not in occupied_series:
@@ -122,6 +155,8 @@ def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
                     continue
             # Missed/blocked targets get the first remaining opening, not a new
             # weighted target that could postpone them again on each refresh.
+            if shared is not None and item.get("target_date") and item.get("daypart"):
+                shared.unreserve(channel, item)
             item["target_date"] = ""
             item["overdue"] = True
             if target:
@@ -168,8 +203,9 @@ def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
     budgets = [total * weight for weight in PHASE_WEIGHTS]
     batches = [[], [], []]
     queues = {series: list(queue) for series, queue in pending.items()}
-    def tie(series):
-        return hashlib.sha256(f"{identity}:{series}".encode()).hexdigest(), series
+    def tie(series, extra=""):
+        value = f"{identity}:{series}" + (f":{extra}" if extra else "")
+        return hashlib.sha256(value.encode()).hexdigest(), series
     for phase in range(3):
         while any(queues.values()):
             available = [(series, queue[0]) for series, queue in queues.items() if queue]
@@ -182,8 +218,12 @@ def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
                 if not required and (deficit <= 0 or min(abs(deficit - item["duration_ms"])
                                                         for _, item in available) >= abs(deficit)):
                     break
+            # Comparable budget fits use a channel-specific ordering. Exact
+            # duration matching otherwise picks the same long movie everywhere.
+            bucket_ms = max(60_000, total // 10) if variety else 1
             series, item = min(available, key=lambda pair: (
-                abs(deficit - pair[1]["duration_ms"]), tie(pair[0])))
+                abs(deficit - pair[1]["duration_ms"]) // bucket_ms,
+                tie(pair[0], f"{phase}:{pair[1]['asset_id']}" if variety else "")))
             queues[series].pop(0)
             batches[phase].append((series, item))
             phase_minutes[phase] += item["duration_ms"]
@@ -196,6 +236,9 @@ def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
     for phase, batch in enumerate(batches):
         phase_dates = [day for day in all_dates if phase_for(day, start, end) == phase]
         for index, (series, item) in enumerate(batch):
+            if cancelled is not None and cancelled():
+                from retrotv.process_control import ProcessCancelled
+                raise ProcessCancelled("Holiday planning deferred")
             remaining_by_series[series] -= 1
             ideal_index = (round((index + 1) * len(phase_dates) / len(batch) - 1)
                            if phase == 2 or count <= 2 else
@@ -221,11 +264,24 @@ def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
                     continue
                 for part, minute, footprint in options(series, item, day):
                     if fits(day, part, minute, footprint):
-                        score = ((day - lower).days if item.get("overdue") else
-                                 abs(phase_for(day, start, end) - phase),
-                                 0 if item.get("overdue") else abs((day - ideal).days),
-                                 day_load[day.isoformat()], part_load[(series, part)],
-                                 day, part, minute)
+                        phase_distance = ((day - lower).days if item.get("overdue") else
+                                          abs(phase_for(day, start, end) - phase))
+                        distance = 0 if item.get("overdue") else abs((day - ideal).days)
+                        if variety:
+                            if item.get("overdue"):
+                                phase_distance = abs(phase_for(day, start, end) - phase_for(lower, start, end))
+                                distance = (day - lower).days
+                            overlap, same_date = shared.score(channel, item, day, minute, footprint) if shared else (0, 0)
+                            priority = placement_priority(series, item, day, part, minute) if placement_priority else 0
+                            score = (phase_distance, priority, overlap, same_date,
+                                     day_load[day.isoformat()], part_load[(series, part)],
+                                     distance // 3 if count > 2 else distance,
+                                     tie(series, f"{item['asset_id']}:{day}:{part}:{minute}"),
+                                     day, part, minute)
+                        else:
+                            score = (phase_distance, distance,
+                                     day_load[day.isoformat()], part_load[(series, part)],
+                                     day, part, minute)
                         choices.append((score, day, part, minute, footprint))
             if choices:
                 # A dense series cannot put half its episodes in the last
@@ -238,6 +294,8 @@ def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
                 _, day, part, minute, footprint = min(choices)
                 item.update(target_date=day.isoformat(), daypart=part, slot=minute,
                             footprint_ms=footprint)
+                if shared is not None:
+                    item["shared_overlaps"] = shared.conflicts(channel, item, day, minute, footprint)
                 reserve(series, item)
                 last_date[series] = day
                 item.pop("overdue", None)
@@ -246,6 +304,8 @@ def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
                 # Do not allow a later episode to overtake an unplaceable one.
                 last_date[series] = end
             kept[series].append(item)
+            # The coordinator advances one assignment per channel per round.
+            yield item
     saved["calendar"] = {series: sorted(entries, key=lambda item: (
         item.get("target_date") or "9999", episode_key(catalog[series][item["asset_id"]].source_relative_path)))
         for series, entries in kept.items()}
@@ -257,10 +317,11 @@ def prepare_calendar(saved, candidates, today, start, end, *, episode_key,
         for item in entries:
             if item.get("target_date"):
                 actual[phase_for(date.fromisoformat(item["target_date"]), start, end)] += item["duration_ms"]
-    saved["pacing"] = {"policy": "end_ramp", "basis": "program_minutes",
-                       "start": start.isoformat(), "end": end.isoformat(),
-                       "weights": list(PHASE_WEIGHTS),
-                       "planned_minutes_by_third": [round(value / 60_000, 2) for value in actual]}
+    saved.setdefault("pacing", {}).update(
+        policy="end_ramp", basis="program_minutes", start=start.isoformat(), end=end.isoformat(),
+        weights=list(PHASE_WEIGHTS),
+        planned_minutes_by_third=[round(value / 60_000, 2) for value in actual],
+    )
 
 
 def due_package(overlay, series, part, day):

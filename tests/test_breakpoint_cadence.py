@@ -44,6 +44,21 @@ class TimingTests(unittest.TestCase):
                                  {},300_000,240_000,False,1_800_000)
         self.assertEqual([c['offset_ms'] for c in selected],[500_000,1_000_000])
 
+    def test_fades_outrank_scene_cuts_and_silence_gives_fades_priority(self):
+        targets = [{'index': 1, 'target_ms': 735_700, 'role': 'interior'}]
+        scene = cue(601_476, 'scene', silence=True, chapter_supported=True)
+        fade = cue(806_660, noisy_black=True)
+        silent_fade = cue(873_936, silence=True, noisy_black=True)
+        for candidates, expected in [
+            ([scene, fade], fade),
+            ([scene, fade, silent_fade], silent_fade),
+        ]:
+            with self.subTest(expected=expected['offset_ms']):
+                selected, _ = select_breaks(
+                    targets, candidates, {}, 300_000, 240_000, True, 1_471_400,
+                )
+                self.assertEqual([cut['offset_ms'] for cut in selected], [expected['offset_ms']])
+
     def test_strong_cue_beyond_window_and_weak_cues_within_window(self):
         targets=[{'index':1,'target_ms':600_000,'role':'interior'}]
         for fallback in (True,False):

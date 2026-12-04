@@ -81,6 +81,10 @@ def build_prompt(
         )
     elif purpose == "interstitials":
         if not include_station_name:
+            generated_logo = (
+                "Create background artwork. "
+                "Render any generic lettering explicitly requested in the art direction. "
+            )
             logo_space = "Fill the frame with the background design. Do not reserve an empty logo badge, circle, frame, or placeholder. "
         elif has_logo_reference:
             logo_space = (

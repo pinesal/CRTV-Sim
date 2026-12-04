@@ -143,7 +143,7 @@ class HolidayModesTests(unittest.TestCase):
         state=json.loads(self.connection.execute("SELECT state_json FROM recurring_lineup_snapshots WHERE generation_id=?",(result.generation_id,)).fetchone()[0])
         return result, state, builder.entries(result.generation_id)
 
-    def test_all_modes_use_same_dates_regular_fallback_and_separate_progress(self):
+    def test_all_modes_use_seasonal_thirds_regular_fallback_and_separate_progress(self):
         # Each subtest is an independent temporary catalog, with no real media.
         for recurring, content_only in ((False,False),(True,False),(False,True)):
             with self.subTest(recurring=recurring,content_only=content_only):
@@ -153,8 +153,9 @@ class HolidayModesTests(unittest.TestCase):
                 _,initial,rows=self.generate(date(2026,12,1))
                 self.assertFalse(any(row["asset_id"] is not None and row["asset_id"]>=100 for row in rows))
                 calendar=initial["holiday_lineups"]["christmas"]["calendar"]["Holiday"]
-                self.assertEqual([item["target_date"] for item in calendar],
-                                 ["2026-12-05","2026-12-14","2026-12-21","2026-12-25"])
+                from retrotv.holiday_pacing import phase_for
+                self.assertEqual([phase_for(date.fromisoformat(item["target_date"]), date(2026,12,1), date(2026,12,25))
+                                  for item in calendar], [0,1,2,2])
                 for item in calendar:
                     _,state,rows=self.generate(date.fromisoformat(item["target_date"]))
                     holiday={row["asset_id"] for row in rows if row["asset_id"] is not None and row["asset_id"]>=100}
@@ -191,9 +192,10 @@ class HolidayModesTests(unittest.TestCase):
 
     def test_locked_future_holiday_remains_reserved_during_policy_upgrade(self):
         self.setup_holiday()
-        self.generate(date(2026,12,1))
-        for day in (5,14,21,25):
-            result,_,rows=self.generate(date(2026,12,day))
+        _,state,_=self.generate(date(2026,12,1))
+        targets=[item["target_date"] for item in state["holiday_lineups"]["christmas"]["calendar"]["Holiday"]]
+        for day in targets:
+            result,_,rows=self.generate(date.fromisoformat(day))
         locked_rows=[tuple(row) for row in rows]
         self.connection.execute("UPDATE schedule_generations SET locked=1 WHERE id=?",(result.generation_id,))
         raw=self.connection.execute("SELECT generation_id,state_json FROM recurring_lineup_snapshots WHERE schedule_date='2026-12-01'").fetchone()
@@ -206,7 +208,7 @@ class HolidayModesTests(unittest.TestCase):
         entries=state["holiday_lineups"]["christmas"]["calendar"]["Holiday"]
         fixed=[item for item in entries if 103 in package_ids(item)]
         self.assertEqual(len(fixed),1)
-        self.assertEqual(fixed[0]["target_date"],"2026-12-25")
+        self.assertEqual(fixed[0]["target_date"],targets[-1])
         self.assertTrue(fixed[0]["protected"])
         self.assertEqual([tuple(row) for row in ScheduleBuilder(self.connection,self.config).entries(result.generation_id)],locked_rows)
 

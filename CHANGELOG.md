@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+## 0.9.61 — 2026-12-04
+
+- Give scheduled channels distinct, coordinated holiday calendars for the full
+  season. Vary program order, dates, dayparts and compatible start times while
+  retaining the approximate 20% / 30% / 50% buildup of program minutes.
+- Prefer different times and dates for shared holiday movies, episodes and
+  shorts, including shadows targeting the same video. Reserve full packages
+  including commercial allowance and report overlaps when capacity forces them.
+- Reset the affected current season's holiday progress once on upgrade. Rebuild
+  unlocked schedules while TV is stopped, retaining today's elapsed complete
+  packages, regular/weekly progress, locked dates and history. Persist seasonal
+  projections through older locked snapshots and housekeeping; retain valid
+  assignments through refreshes and title corrections.
+- Add Undated Internet Media imports on scheduled channels for movies, episodes
+  and supporting clips. Prepare one selected item per source, download into its
+  assigned channel/daypart, wait for library processing, then advance after a
+  completed scheduled airing. Keep finished downloads in the regular library.
+- Show disabled Internet Media sources clearly and support removing sources
+  while preserving finished media. Keep chronological and At Your Pace behavior.
+- Make repeated recurring-lineup rerolls choose a fresh layout and propagate it
+  through unlocked future schedules without discarding recorded progress.
+- Include the artwork, fade-priority and schedule-stability fixes tested in
+  private 0.9.60 builds: allow requested generic lettering with automatic branding
+  off, prefer fades with silence, and keep act-break updates from rerolling
+  existing shows or cuts. Starting TV cancels pending maintenance activation.
+
+- Add a TV remote to the Dashboard with channel up and down, Last, Guide, a
+  channel keypad, and mpv volume and mute controls.
+- Preserve unsaved dates, tie order, and selections when Internet Media refreshes.
+
+## 0.9.60 — 2026-11-08
+
+- Use the open-ended art prompt for interstitials generated with station branding
+  unchecked. The art direction can request generic lettering such as “News Station.”
+- Rank qualifying fades to black above scene cuts. Give fades with silence the
+  highest automatic priority.
+
+- Keep automatic and manual act-break updates from invalidating existing schedules
+  or changing the seed used to select shows. Newly generated schedules use the
+  latest cuts. Adopt existing lineups during upgrade without rerolling them.
+- Cancel background maintenance when TV starts and prevent an unfinished schedule
+  refresh from publishing after playback resumes.
+
 ## 0.9.59 — 2026-11-04
 
 - Add optional Dashboard alerts for new Windows portable releases on GitHub.

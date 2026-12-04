@@ -3,7 +3,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$buildName = 'CRTV-Sim-Portable-0.9.59'
+$buildName = 'CRTV-Sim-Portable-0.9.61'
 $parent = Split-Path -Parent $PSScriptRoot
 $candidates = if ($FeatureBuild) {
     if ([IO.Path]::IsPathRooted($FeatureBuild)) {

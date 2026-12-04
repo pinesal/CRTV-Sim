@@ -876,8 +876,14 @@ class LibraryScanner:
             internet_job = self.connection.execute(
                 """SELECT j.state FROM remote_episodes e
                    JOIN internet_preparation_jobs j ON j.episode_id=e.id
-                   WHERE e.local_path=? AND e.retained=1""",
-                (str(path.resolve()),),
+                   WHERE e.local_path=? AND e.retained=1
+                   UNION ALL
+                   SELECT j.state FROM internet_preparation_jobs j
+                   JOIN remote_episodes e ON e.id=j.episode_id
+                   JOIN internet_sources s ON s.id=e.source_id
+                   WHERE s.ordering_mode='undated' AND j.final_path=? AND j.state='validating'
+                   """,
+                (str(path.resolve()), str(path.resolve())),
             ).fetchone()
         except sqlite3.OperationalError:
             internet_job = None

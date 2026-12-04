@@ -35,6 +35,7 @@ from retrotv.maintenance_window import (
 )
 from retrotv.normalization import NormalizationService
 from retrotv.playback import (
+    MpvIpcPlayer,
     PlaybackController,
     PlaybackError,
     ScheduleResolver,
@@ -51,6 +52,10 @@ from retrotv.synthetic import (
     weather_channel_reader,
 )
 from retrotv.weather_companion import WeatherCompanionManager
+
+
+_REMOTE_AUDIO_ACTIONS = frozenset({"volume-up", "volume-down", "mute"})
+_REMOTE_ACTIONS = _REMOTE_AUDIO_ACTIONS | {"channel-up", "channel-down", "last-channel", "guide"}
 
 
 class ApplicationRuntime:
@@ -614,6 +619,7 @@ class ApplicationRuntime:
                 "tv_error": self.tv_error,
                 "requested_channel": self.requested_channel,
                 "previous_channel": self.previous_channel,
+                "remote_audio_available": self._remote_audio_available(),
                 "digit_buffer": self.digit_buffer,
                 "now_playing": (
                     {
@@ -832,6 +838,7 @@ class ApplicationRuntime:
             if self.playback_thread and self.playback_thread.is_alive():
                 self.tune(requested)
                 return
+            self.maintenance_cancel_event.set()
             self.tv_state = "starting"
             self.tv_error = None
             self.requested_channel = requested
@@ -875,11 +882,13 @@ class ApplicationRuntime:
         self._record_human_activity()
         with self.lock:
             self._assert_channel_not_deleting(resolved)
+            controller = self.controller
+            if controller is None and self.playback_thread and self.playback_thread.is_alive():
+                raise ValueError("TV is still starting. Try again in a moment.")
             if self.requested_channel != resolved:
                 self.previous_channel = self.requested_channel
                 self.tuned_since = datetime.now(self.timezone)
             self.requested_channel = resolved
-            controller = self.controller
             if controller is None or not self.playback_thread:
                 self.start_tv(resolved)
                 return
@@ -1159,6 +1168,7 @@ class ApplicationRuntime:
         with self.lock:
             if self._exclusive_media_job_running():
                 return False
+            self.maintenance_cancel_event.clear()
             self.maintenance_thread = threading.Thread(
                 target=self._maintenance_worker,
                 name="retrotv-maintenance",
@@ -1453,6 +1463,22 @@ class ApplicationRuntime:
                 if self.tv_state != "error":
                     self.tv_state = "stopped"
 
+    def _remote_audio_available(self) -> bool:
+        controller = self.controller
+        return bool(
+            self.tv_state == "playing" and controller
+            and isinstance(controller.player, MpvIpcPlayer)
+        )
+
+    def remote_control(self, action: str) -> None:
+        if action not in _REMOTE_ACTIONS:
+            raise ValueError("Unknown TV remote button")
+        if action == "last-channel" and not self.previous_channel:
+            raise ValueError("There is no previous channel yet")
+        if action in _REMOTE_AUDIO_ACTIONS and not self._remote_audio_available():
+            raise ValueError("Start TV with mpv to use the remote volume controls")
+        self._dispatch_player_action(action)
+
     def _handle_player_action(self, action: str) -> None:
         # A remote action must not terminate playback when its destination is
         # unavailable (for example Last channel after Weather loses its video).
@@ -1493,12 +1519,13 @@ class ApplicationRuntime:
         elif action == "retune":
             if self.controller:
                 self.controller.request_retune()
-        elif action == "volume-up" and self.controller:
-            self.controller.player.adjust_volume(5)
-        elif action == "volume-down" and self.controller:
-            self.controller.player.adjust_volume(-5)
-        elif action == "mute" and self.controller:
-            self.controller.player.toggle_mute()
+        elif action in _REMOTE_AUDIO_ACTIONS:
+            controller = self.controller
+            if controller is not None:
+                if action == "mute":
+                    controller.player.toggle_mute()
+                else:
+                    controller.player.adjust_volume(5 if action == "volume-up" else -5)
         elif action == "last-channel" and self.previous_channel:
             self.tune(self.previous_channel)
         elif action in {"channel-up", "channel-down"}:
@@ -2318,6 +2345,7 @@ class ApplicationRuntime:
             )
         connection = connect_database(self.config.database_path)
         try:
+            ScheduleBuilder(connection, self.config).adopt_legacy_generations()
             backup_result = self._perform_database_backup(connection, force=False)
             with self.lock:
                 self.maintenance["database_backup"] = backup_result
@@ -2577,8 +2605,13 @@ class ApplicationRuntime:
                 for slug in channel_slugs:
                     if self._maintenance_should_stop():
                         break
-                    if not scheduler.generation_is_current(str(slug), target):
-                        scheduler.generate_day(str(slug), target)
+                    if not scheduler.generation_is_current(str(slug), target,
+                            cancelled=lambda: self._maintenance_should_stop() or not self._tv_is_idle()):
+                        scheduler.generate_day(
+                            str(slug), target,
+                            cancelled=lambda: self._maintenance_should_stop() or not self._tv_is_idle(),
+                            activation_lock=self.lock,
+                        )
                         created += 1
             with self.lock:
                 self.maintenance["schedules_created"] = created
@@ -2612,6 +2645,10 @@ class ApplicationRuntime:
                 self.maintenance["state"] = (
                     "deferred" if self._maintenance_should_stop() else "idle"
                 )
+                self.maintenance["stage"] = None
+        except ProcessCancelled:
+            with self.lock:
+                self.maintenance["state"] = "deferred"
                 self.maintenance["stage"] = None
         except Exception as exc:
             with self.lock:

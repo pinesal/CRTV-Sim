@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import copy
 import json
 import math
 import random
 import re
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, tzinfo
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from retrotv.config import AppConfig
@@ -17,16 +19,24 @@ from retrotv.iptv import IPTVService
 from retrotv.blocks import BlockService
 from retrotv.breakpoints import BreakpointAnalyzer
 from retrotv.program_timing import normal_package_ms
+from retrotv.process_control import ProcessCancelled
 from retrotv.bumper_cues import effective_bumper_cue, series_matches, configured_bumper_clues
 from retrotv.graphics import GraphicsService
 from retrotv.recurring_scopes import ScopePlacement, allocate_recurring_scopes
 from retrotv.seasonal import RuleContext, SeasonalRuleEngine
 from retrotv.weekly_lineups import WeeklyLineups, seed_weekly
-from retrotv.holiday_pacing import PACING_REVISION, prepare_calendar, due_package, package_ids
+from retrotv.holiday_pacing import PACING_REVISION, prepare_calendar, due_package, package_ids, reconcile_catalog
+from retrotv.holiday_network import HolidayNetworkPlanner, schedule_lock
 
 
 PLACEMENT_CTE = """
-WITH placements AS (
+WITH pending_imports AS (
+    SELECT e.asset_id FROM remote_episodes e
+    JOIN internet_sources s ON s.id=e.source_id
+    JOIN internet_preparation_jobs j ON j.episode_id=e.id
+    WHERE s.ordering_mode='undated' AND e.retained=1 AND e.asset_id IS NOT NULL AND j.state<>'ready'
+),
+placements AS (
     SELECT a.id AS asset_id,a.display_title,a.original_filename,a.series_title,
            a.media_type,a.source_relative_path,a.collection_type,
            a.collection_slug,a.holiday_slug,a.holiday_weekly_slug,
@@ -37,6 +47,7 @@ WITH placements AS (
     FROM assets a JOIN asset_eligibility e ON e.asset_id=a.id AND e.enabled=1
     WHERE a.source_root_id IN (SELECT id FROM storage_roots WHERE source_kind='managed')
       AND a.review_status='ready' AND a.enabled_for_scheduling=1
+      AND a.id NOT IN (SELECT asset_id FROM pending_imports)
       AND a.integrity_status IN ('ready','not_scanned')
     UNION ALL
     SELECT a.id AS asset_id,a.display_title,a.original_filename,
@@ -52,6 +63,7 @@ WITH placements AS (
     WHERE s.status='ready' AND a.review_status='ready'
       AND a.source_root_id IN (SELECT id FROM storage_roots WHERE source_kind='managed')
       AND a.enabled_for_scheduling=1
+      AND a.id NOT IN (SELECT asset_id FROM pending_imports)
       AND a.integrity_status IN ('ready','not_scanned')
     UNION ALL
     SELECT a.id,a.display_title,a.original_filename,a.series_title,a.media_type,
@@ -662,29 +674,6 @@ class ScheduleBuilder:
             """,
             (channel_slug,),
         ).fetchall()
-        breakpoint_rows = self.connection.execute(
-            """
-            SELECT b.asset_id,b.source_signature,b.status,b.selected_offset_ms,
-                   b.selected_method,b.confidence
-            FROM asset_break_analyses b JOIN assets a ON a.id=b.asset_id
-            WHERE a.channel_slug=?
-               OR EXISTS (
-                    SELECT 1 FROM asset_eligibility e
-                    WHERE e.asset_id=a.id AND e.channel_slug IN (?, '*')
-               )
-            ORDER BY b.asset_id
-            """,
-            (channel_slug, channel_slug),
-        ).fetchall()
-        selected_break_rows = self.connection.execute(
-            """SELECT c.asset_id,c.offset_ms,c.method,c.score,c.signals_json
-               FROM asset_break_candidates c JOIN assets a ON a.id=c.asset_id
-               WHERE c.selected=1 AND (a.channel_slug=? OR EXISTS (
-                   SELECT 1 FROM asset_eligibility e WHERE e.asset_id=a.id
-                   AND e.channel_slug IN (?, '*')))
-               ORDER BY c.asset_id,c.offset_ms""",
-            (channel_slug, channel_slug),
-        ).fetchall()
         shadow_rows = self.connection.execute(
             """
             SELECT s.id,s.shadow_relative_path,s.target_asset_id,
@@ -758,8 +747,6 @@ class ScheduleBuilder:
             },
             "graphics": [tuple(row) for row in graphic_rows],
             "graphics_audio": [tuple(row) for row in graphic_audio_rows],
-            "breakpoints": [tuple(row) for row in breakpoint_rows],
-            "selected_breaks": [tuple(row) for row in selected_break_rows],
             "library": [tuple(row) for row in library_rows],
             "shadows": [tuple(row) for row in shadow_rows],
             "weekly_promo_settings": [tuple(row) for row in promo_settings_rows],
@@ -1707,6 +1694,7 @@ class ScheduleBuilder:
     def _holiday_recurring_plans(
         self, channel_slug: str, schedule_date: date, state: dict[str, object],
         template: str, clock_slots: dict[str, set[str]],
+        *, rules=None,
     ) -> list[dict[str, Any]]:
         """Allocate seasonal slots and a paced calendar of holiday episodes."""
         seasonal = state.setdefault("holiday_lineups", {})
@@ -1715,7 +1703,15 @@ class ScheduleBuilder:
         self._holiday_reservations = {}
         self._holiday_capacity_cache = {}
         self._holiday_content_windows = {}
-        for rule in self.rules.active_holidays(schedule_date):
+        collecting = getattr(self, "_holiday_network_collect", None)
+        network = None
+        if collecting is None:
+            network = getattr(self, "_holiday_network_plan", None)
+            if network is None:
+                network = HolidayNetworkPlanner(self).prepare(
+                    schedule_date, cancelled=getattr(self, "_schedule_cancelled", None),
+                )
+        for rule in self.rules.active_holidays(schedule_date) if rules is None else rules:
             if rule.mode == "decorate":
                 continue
             saved = seasonal.setdefault(rule.slug, {
@@ -1729,11 +1725,72 @@ class ScheduleBuilder:
                     weights=rule.weights, cooldown_seconds=rule.cooldown_seconds,
                 ) for part in self.dayparts
             }
+            # Multiple scopes (or renamed shadow folders) do not turn the
+            # same physical holiday video into multiple seasonal programs.
+            canonical_series = {}
+            for part, pool in candidates.items():
+                candidates[part] = [replace(item, series=canonical_series.setdefault(item.asset_id, item.series))
+                                    for item in pool]
             catalog: dict[str, dict[int, Candidate]] = {}
             for pool in candidates.values():
                 for item in pool:
                     catalog.setdefault(item.series, {})[item.asset_id] = item
             eligible = {series: set(assets) for series, assets in catalog.items()}
+            coordinated = network.get("calendars", {}).get(channel_slug, {}).get(rule.slug) if network else None
+            token = coordinated.get("network_reset_token") if coordinated else saved.get("network_reset_token")
+            if token:
+                checkpoint = self.connection.execute(
+                    """SELECT state_json,schedule_date FROM holiday_network_progress
+                       WHERE channel_slug=? AND holiday_slug=? AND reset_token=? AND schedule_date<?
+                       ORDER BY schedule_date DESC LIMIT 1""",
+                    (channel_slug,rule.slug,token,schedule_date.isoformat()),
+                ).fetchone()
+                if checkpoint and (saved.get("network_reset_token") != token or
+                                   checkpoint["schedule_date"] >= str(saved.get("last_date") or "")):
+                    saved.update(json.loads(checkpoint["state_json"]))
+                # A legacy locked snapshot cannot overwrite the new season's
+                # progress. Count its actual fixed airings after the checkpoint.
+                anchor = (coordinated or saved).get("network_rollout_start", (network or {}).get("rollout_start", schedule_date.isoformat()))
+                first = max(anchor, (date.fromisoformat(checkpoint["schedule_date"]) + timedelta(days=1)).isoformat()
+                            if checkpoint else anchor)
+                for row in self.connection.execute(
+                    """SELECT e.asset_id,e.starts_at,e.media_start_ms,e.media_end_ms,e.explanation_json
+                       FROM schedule_generations g JOIN channels c ON c.id=g.channel_id
+                       JOIN schedule_entries e ON e.generation_id=g.id
+                       WHERE c.slug=? AND g.status='active' AND g.locked=1 AND e.is_program=1
+                         AND g.schedule_date>=? AND g.schedule_date<? ORDER BY e.starts_at""",
+                    (channel_slug,first,schedule_date.isoformat()),
+                ):
+                    selection = json.loads(row["explanation_json"] or "{}").get("selection", {})
+                    if selection.get("collection_type") != "holiday" or selection.get("collection") != rule.slug:
+                        continue
+                    series = next((name for name, assets in catalog.items() if row["asset_id"] in assets), None)
+                    if series is None:
+                        continue
+                    saved["network_reset_token"] = token
+                    progress = saved.setdefault("progress", {}).setdefault(series, {"seen_asset_ids": []})
+                    progress["last_asset_id"] = row["asset_id"]
+                    progress["seen_asset_ids"] = sorted(set(progress["seen_asset_ids"]) | {row["asset_id"]})
+                    saved.setdefault("history", []).append({"date": row["starts_at"][:10], "series": series,
+                        "asset_ids": [row["asset_id"]], "duration_ms": row["media_end_ms"] - row["media_start_ms"]})
+            if coordinated is not None:
+                same_run = saved.get("network_reset_token") == coordinated["network_reset_token"]
+                retained = {key: saved.get(key) for key in ("progress", "history", "completed")}
+                saved.update(copy.deepcopy(coordinated))
+                if same_run:
+                    saved.update({key: value for key, value in retained.items() if value is not None})
+                reconcile_catalog(saved, catalog, _episode_key)
+                previous = {series: int(row["last_asset_id"]) for series, row in saved["progress"].items()
+                            if row.get("last_asset_id") is not None}
+                plan = {
+                    part.slug: dict(saved["slots"].get(self._recurring_state_key(template, part.slug), {}))
+                    for part in self.dayparts
+                }
+                pools = {part: self._series_state(pool, previous) for part, pool in candidates.items()}
+                result.append({"slug": rule.slug, "saved": saved, "plan": plan, "pools": pools,
+                               "eligible": eligible, "waiting": saved["queues"].get(template, {}),
+                               "done": set(), "used": set(), "airings": [], "series_today": set()})
+                continue
             progress = saved["progress"]
             # Completion uses the current eligible catalog. Keep historical
             # progress so temporarily unavailable files can return safely.
@@ -1742,7 +1799,9 @@ class ScheduleBuilder:
             all_groups, all_pointers = self._series_state(
                 [item for pool in catalog.values() for item in pool.values()], previous
             )
-            season_start, season_end = self._holiday_season_bounds(rule, schedule_date)
+            season_start, season_end = getattr(self, "_holiday_network_bounds", {}).get(
+                rule.slug, self._holiday_season_bounds(rule, schedule_date),
+            )
             season_key = season_start.isoformat()
             completed = saved.setdefault("completed", {})
             if saved.get("season_key") != season_key:
@@ -1766,8 +1825,9 @@ class ScheduleBuilder:
             prior = {part.slug: saved["slots"].get(self._recurring_state_key(template, part.slug), {})
                      for part in self.dayparts}
             plan, waiting = allocate_recurring_scopes(
-                self._recurring_source_scopes(channel_slug, rule.slug,
-                                              rule.allows_shared_movie(channel_slug)),
+                [placement for placement in self._recurring_source_scopes(
+                    channel_slug, rule.slug, rule.allows_shared_movie(channel_slug))
+                 if placement.series in eligible],
                 remaining, prior, saved["queues"].get(template, {}), progress,
                 eligible, template, schedule_date.isoformat(), fill_repeats=False,
                 slot_spans=spans, clock_slot_minutes=self.clock_slot_minutes,
@@ -1883,6 +1943,9 @@ class ScheduleBuilder:
         content_only = preferences["presentation_format"] == "content_only"
         slot_cache = self._holiday_capacity_cache.setdefault(content_only, {})
         content_windows = self._holiday_content_windows
+        reservations = self._holiday_reservations
+        collecting = getattr(self, "_holiday_network_collect", None)
+        cutoff = getattr(self, "_holiday_network_cutoff", None)
         base_names = {}
         if preferences["recurring_enabled"] and not content_only:
             for part in self.dayparts:
@@ -1896,7 +1959,11 @@ class ScheduleBuilder:
             (channel_slug, season_start.isoformat(), season_end.isoformat()))}
         # All patterns and exact/broad scopes participate in the season, not
         # just the pattern used by the first date inside the seven-day horizon.
+        preferred_placements = set()
         def options(series, package, day):
+            cancelled = getattr(self, "_holiday_network_cancelled", None)
+            if cancelled is not None and cancelled():
+                raise ProcessCancelled("Holiday planning deferred because maintenance stopped")
             if day.isoformat() in locked:
                 return []
             if day not in slot_cache:
@@ -1922,7 +1989,7 @@ class ScheduleBuilder:
                 assigned = {key.split(":", 1)[1] for key, values in saved.get("slots", {}).items()
                             if series in values.values()}
             for part in package["eligible_dayparts"]:
-                if assigned and part not in assigned:
+                if collecting is None and assigned and part not in assigned:
                     continue
                 available = slots.get(part, set())
                 footprint = (package["duration_ms"] if content_only else
@@ -1932,6 +1999,8 @@ class ScheduleBuilder:
                 key = self._recurring_state_key(pattern, part)
                 stable = [int(minute) for minute, name in saved.get("slots", {}).get(key, {}).items()
                           if name == series]
+                if collecting is not None:
+                    stable = []
                 folder = package.get("series_folder_name")
                 if folder and preferences["recurring_enabled"] and not content_only:
                     names = base_names.get((part, folder), set())
@@ -1939,15 +2008,20 @@ class ScheduleBuilder:
                                 if name in names]
                     if matching:
                         stable = matching
+                        preferred_placements.update((series, day, part, minute) for minute in matching)
                 minutes = sorted(available, key=int)
                 if content_only:
                     minutes = sorted(set(minutes) | {
-                        str(math.ceil(hi / 60_000)) for _, hi in self._holiday_reservations.get((day.isoformat(), part), [])}, key=int)
+                        str(math.ceil(hi / 60_000)) for _, hi in reservations.get((day.isoformat(), part), [])}, key=int)
                 if stable and not content_only:
                     minutes = [str(minute) for minute in sorted(stable) if str(minute) in available]
                     if not minutes:
                         minutes = [minute for minute in sorted(available, key=int) if int(minute) >= min(stable)]
                 for minute in minutes:
+                    if cutoff and day.isoformat() == cutoff["date"]:
+                        candidate_start = datetime.combine(day, time.min, self.timezone) + timedelta(minutes=int(minute))
+                        if candidate_start < datetime.fromisoformat(cutoff["ends_at"]):
+                            continue
                     fits = (any(first * 60_000 <= int(minute) * 60_000
                                 and int(minute) * 60_000 + footprint <= last * 60_000
                                 for first, last in content_windows[day].get(part, []))
@@ -2003,14 +2077,21 @@ class ScheduleBuilder:
             entries = saved.setdefault("calendar", {}).setdefault(series, [])
             entries[:] = [entry for entry in entries if not set(package_ids(entry)) & set(item["asset_ids"])]
             entries.append(item)
-        prepare_calendar(saved, candidates, schedule_date, season_start, season_end,
-                         episode_key=_episode_key, target_ms=self.short_program_target_ms,
-                         slot_ms=self.short_program_slot_ms, pairing=self.same_series_pairing,
-                         content_only=content_only, options=options,
-                         reservations=self._holiday_reservations,
-                         identity=f"{channel_slug}:{season_start}:{season_end}")
+        arguments = dict(
+            saved=saved, candidates=candidates, today=schedule_date, start=season_start, end=season_end,
+            episode_key=_episode_key, target_ms=self.short_program_target_ms,
+            slot_ms=self.short_program_slot_ms, pairing=self.same_series_pairing,
+            content_only=content_only, options=options, reservations=reservations,
+            identity=f"{channel_slug}:{rule_slug}:{season_start}:{season_end}",
+            placement_priority=lambda series, item, day, part, minute:
+                0 if (series, day, part, minute) in preferred_placements else 1,
+        )
+        if collecting is not None:
+            collecting.append({"channel": channel_slug, "rule": rule_slug, "arguments": arguments})
+        else:
+            prepare_calendar(**arguments)
         saved["slug"] = rule_slug
-        saved["pacing"]["missing_regular_dayparts"] = [
+        saved.setdefault("pacing", {})["missing_regular_dayparts"] = [
             part for part in candidates if candidates[part]
             and not self._candidates(channel_slug, part, ("episode", "short", "movie", "complete_block"))]
 
@@ -2384,10 +2465,20 @@ class ScheduleBuilder:
                                        for template, queues in saved.get("queues", {}).items()},
                            "last_date": saved.get("last_date"),
                            "pacing": saved.get("pacing"),
+                           "plan_revision": saved.get("network_revision"),
+                           "shared_overlaps": [
+                               {"series": series, "target_date": item.get("target_date"), **detail}
+                               for series, entries in saved.get("calendar", {}).items() for item in entries
+                               for detail in item.get("shared_overlaps", [])],
                            "airings": saved.get("airings", []),
                            "upcoming_airings": sorted(upcoming, key=lambda item: (
                                item.get("target_date", ""), item.get("daypart", ""), item.get("series", ""))),
                            "deferred": saved.get("deferred", [])})
+            if saved.get("network_revision"):
+                # Flexible dated airings do not constitute a repeating weekly
+                # grid. Keep the response shape without advertising old slots.
+                active[-1]["patterns"] = {}
+                active[-1]["waiting"] = {}
         resumes = None
         if active:
             for offset in range(1, 367):
@@ -3587,6 +3678,7 @@ class ScheduleBuilder:
         rng: random.Random,
         weekly_lineups=None,
         seasonal_state=None,
+        prefix=(),
     ) -> list[TimelineItem]:
         """Build a channel-wide, real-duration sequence with no interruptions.
 
@@ -3606,10 +3698,12 @@ class ScheduleBuilder:
             str,
             tuple[dict[str, list[Candidate]], dict[str, int], list[str], int],
         ] = {}
-        items: list[TimelineItem] = []
-        used_programs: set[int] = set()
-        carried_cursor = day_start
-        programming_block_number = 0
+        items: list[TimelineItem] = list(prefix)
+        previous.update(self._prefix_previous(prefix))
+        used_programs: set[int] = {item.asset_id for item in prefix if item.is_program and item.asset_id is not None}
+        carried_cursor = items[-1].ends_at if items else day_start
+        retained_end = carried_cursor
+        programming_block_number = max((item.programming_block_id or 0 for item in items), default=0)
         last_program_id: int | None = None
         preferences = self.schedule_preferences(channel_slug)
         holiday_overlays = self._holiday_recurring_plans(
@@ -3618,10 +3712,13 @@ class ScheduleBuilder:
             self._ordinary_recurring_clock_slots(channel_slug, schedule_date))
 
         for segment in self.segments_for_date(schedule_date, channel_slug):
+            if retained_end >= segment.ends_at:
+                continue
             live = self._iptv_item(channel_slug, segment)
             if live is not None:
-                self._cut_before_live(items, segment.starts_at)
-                items.append(live)
+                boundary = max(segment.starts_at, retained_end)
+                self._cut_before_live(items, boundary)
+                items.append(replace(live, starts_at=boundary))
                 carried_cursor = segment.ends_at
                 continue
             if carried_cursor >= segment.ends_at:
@@ -3754,12 +3851,13 @@ class ScheduleBuilder:
         scoped_allocation: dict[str, object] | None = None,
         weekly_lineups=None,
         seasonal_state=None,
+        prefix=(),
     ) -> list[TimelineItem]:
         if self.schedule_preferences(channel_slug)["presentation_format"] == "content_only":
             return self._build_content_only_timeline(
-                channel_id, channel_slug, schedule_date, rng, weekly_lineups, seasonal_state
+                channel_id, channel_slug, schedule_date, rng, weekly_lineups, seasonal_state, prefix
             )
-        items: list[TimelineItem] = []
+        items: list[TimelineItem] = list(prefix)
         previous = self._previous_programs(
             channel_id,
             datetime.combine(schedule_date, time.min, self.timezone),
@@ -3778,11 +3876,12 @@ class ScheduleBuilder:
                         if isinstance(row, dict) and row.get("last_asset_id") is not None
                     }
                 )
+        previous.update(self._prefix_previous(prefix))
         state: dict[str, tuple[dict[str, list[Candidate]], dict[str, int], list[str], int]] = {}
         used_programs: set[int] = set()
         last_used: dict[int, datetime] = {}
-        group_number = 0
-        programming_block_number = 0
+        group_number = max((item.sequence_group or 0 for item in items), default=0)
+        programming_block_number = max((item.programming_block_id or 0 for item in items), default=0)
         pending_announcement = False
         last_graphic_at: datetime | None = None
         used_blocks = self._recent_block_ids(
@@ -3838,6 +3937,7 @@ class ScheduleBuilder:
                     and isinstance(assignments, dict)
                     for series in assignments.values() if series
                 },
+                slot_rng=rng if not reuse_recurring_template else None,
             )
             if scoped_allocation is not None:
                 scoped_allocation["plan"] = scoped_plan
@@ -3881,7 +3981,8 @@ class ScheduleBuilder:
             channel_slug, schedule_date
         )
         decided_block_opportunities: set[datetime] = set()
-        carried_cursor = datetime.combine(schedule_date, time.min, self.timezone)
+        carried_cursor = items[-1].ends_at if items else datetime.combine(schedule_date, time.min, self.timezone)
+        retained_end = carried_cursor
         day_end = datetime.combine(
             schedule_date + timedelta(days=1), time.min, self.timezone
         )
@@ -3891,10 +3992,13 @@ class ScheduleBuilder:
             channel_slug,
             include_block_opportunities=True,
         ):
+            if retained_end >= segment.ends_at:
+                continue
             live = self._iptv_item(channel_slug, segment)
             if live is not None:
-                self._cut_before_live(items, segment.starts_at)
-                items.append(live)
+                boundary = max(segment.starts_at, retained_end)
+                self._cut_before_live(items, boundary)
+                items.append(replace(live, starts_at=boundary))
                 carried_cursor = segment.ends_at
                 pending_announcement = False
                 continue
@@ -4777,13 +4881,118 @@ class ScheduleBuilder:
             errors.append("Schedule does not end at the next local midnight")
         return errors
 
+    def _prefix_previous(self, prefix):
+        previous = {}
+        for item in prefix:
+            if not item.is_program or item.asset_id is None or item.programming_owner not in (None, "base"):
+                continue
+            row = self.connection.execute(
+                "SELECT series_title,display_title,original_filename,collection_type,media_type FROM assets WHERE id=?",
+                (item.asset_id,),
+            ).fetchone()
+            if row is None:
+                continue
+            selected = json.loads(item.explanation_json or "{}").get("selection", {})
+            if selected.get("collection_type", row["collection_type"]) or row["media_type"] == "complete_block":
+                continue
+            series = selected.get("series") or row["series_title"] or row["display_title"] or row["original_filename"]
+            previous[series] = item.asset_id
+        return previous
+
+    @staticmethod
+    def _timeline_row(row):
+        return TimelineItem(
+            row["asset_id"], datetime.fromisoformat(row["starts_at"]), datetime.fromisoformat(row["ends_at"]),
+            row["media_start_ms"], row["media_end_ms"], row["entry_type"], row["title"], row["daypart_slug"],
+            row["sequence_group"], row["sequence_position"], bool(row["is_program"]), row["programming_owner"],
+            row["guide_label"], row["explanation_json"], bool(row["protected_block"]), row["guide_listing_title"],
+            row["programming_block_id"], row["graphic_asset_id"],
+        )
+
+    def _holiday_rollout_prefix(self, channel, day, existing, plan):
+        if existing is None or not plan or day != datetime.now(self.timezone).date():
+            return []
+        cutoff = HolidayNetworkPlanner(self)._cutoffs([channel], day, plan).get(channel)
+        if not cutoff or cutoff["date"] != day.isoformat():
+            return []
+        return [self._timeline_row(row) for row in self.entries(existing["id"])
+                if row["ends_at"] <= cutoff["ends_at"]]
+
+    def _seed_holiday_prefix(self, state, prefix, existing, plan, channel):
+        if not state or not prefix or not plan:
+            return
+        old = self.connection.execute(
+            "SELECT state_json FROM recurring_lineup_snapshots WHERE generation_id=?", (existing["id"],)).fetchone()
+        old_holidays = json.loads(old[0]).get("holiday_lineups", {}) if old else {}
+        seen = set()
+        for item in prefix:
+            if not item.is_program or item.asset_id is None:
+                continue
+            selection = json.loads(item.explanation_json or "{}").get("selection", {})
+            if selection.get("collection_type") != "holiday":
+                continue
+            slug = selection.get("collection", selection.get("collection_slug"))
+            coordinated = plan["calendars"].get(channel, {}).get(slug)
+            if not coordinated or old_holidays.get(slug, {}).get("network_reset_token") != coordinated["network_reset_token"]:
+                continue  # The first policy rollout deliberately permits replays.
+            saved = state.setdefault("holiday_lineups", {}).setdefault(slug, {})
+            if saved.get("network_reset_token") != coordinated["network_reset_token"]:
+                saved.update(copy.deepcopy(coordinated))
+            series = selection["series"]
+            progress = saved.setdefault("progress", {}).setdefault(series, {"seen_asset_ids": []})
+            progress["last_asset_id"] = item.asset_id
+            progress["seen_asset_ids"] = sorted(set(progress["seen_asset_ids"]) | {item.asset_id})
+            key = (slug, item.programming_block_id, item.asset_id)
+            if key not in seen:
+                seen.add(key)
+                saved.setdefault("history", []).append({"date": item.starts_at.date().isoformat(),
+                    "series": series, "asset_ids": [item.asset_id],
+                    "duration_ms": sum((p.media_end_ms or 0) - (p.media_start_ms or 0) for p in prefix
+                        if p.is_program and p.programming_block_id == item.programming_block_id and p.asset_id == item.asset_id)})
+            saved["last_date"] = item.starts_at.date().isoformat()
+
+    def _holiday_progress_fingerprint(self, channel, day):
+        rows = self.connection.execute(
+            """SELECT p.holiday_slug,p.reset_token,p.schedule_date,p.state_json FROM holiday_network_progress p
+               WHERE p.channel_slug=? AND p.schedule_date<? AND NOT EXISTS (
+                   SELECT 1 FROM holiday_network_progress newer WHERE newer.channel_slug=p.channel_slug
+                     AND newer.holiday_slug=p.holiday_slug AND newer.reset_token=p.reset_token
+                     AND newer.schedule_date>p.schedule_date AND newer.schedule_date<?)
+               ORDER BY p.holiday_slug,p.reset_token""", (channel,day.isoformat(),day.isoformat()),
+        )
+        return hashlib.sha256(json.dumps([tuple(row) for row in rows],sort_keys=True).encode()).hexdigest()
+
     def generate_day(
         self,
         channel_slug: str,
         schedule_date: date,
         *,
         reroll_token: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        activation_lock: AbstractContextManager[object] | None = None,
     ) -> GenerationResult:
+        with schedule_lock(self.config):
+            self._schedule_cancelled = cancelled
+            try:
+                return self._generate_day(
+                    channel_slug, schedule_date, reroll_token=reroll_token,
+                    cancelled=cancelled, activation_lock=activation_lock,
+                )
+            finally:
+                self._schedule_cancelled = None
+                self._holiday_network_plan = None
+
+    def _generate_day(
+        self,
+        channel_slug: str,
+        schedule_date: date,
+        *,
+        reroll_token: str | None = None,
+        cancelled: Callable[[], bool] | None = None,
+        activation_lock: AbstractContextManager[object] | None = None,
+    ) -> GenerationResult:
+        if cancelled is not None and cancelled():
+            raise ProcessCancelled("Schedule refresh deferred because maintenance stopped")
         self.rules.sync_catalog()
         self.blocks.sync_profiles()
         channel_id = self.ensure_channel(channel_slug)
@@ -4798,6 +5007,8 @@ class ScheduleBuilder:
             raise ValueError(
                 f"Active schedule {existing['id']} is locked and cannot be replaced"
             )
+        self._holiday_network_plan = HolidayNetworkPlanner(self).prepare(schedule_date, cancelled=cancelled)
+        prefix = self._holiday_rollout_prefix(channel_slug, schedule_date, existing, self._holiday_network_plan)
         preferences = self.schedule_preferences(channel_slug)
         recurring_state: dict[str, object] | None = None
         recurring_input_hash = ""
@@ -4834,8 +5045,19 @@ class ScheduleBuilder:
             projection_state = recurring_state
         if projection_state is not None:
             projection_state['regular_recurring'] = recurring_state is not None
+            projection_state['network_progress_input_hash'] = self._holiday_progress_fingerprint(channel_slug,schedule_date)
+        self._seed_holiday_prefix(projection_state, prefix, existing, self._holiday_network_plan, channel_slug)
         weekly_before = json.loads(json.dumps(projection_state.get('weekly_lineups', {}))) if projection_state else {}
         weekly_lineups = WeeklyLineups(self, json.loads(json.dumps(weekly_before))) if has_weekly else None
+        if weekly_lineups is not None:
+            weekly_lineups.record(prefix)
+        if recurring_state is not None:
+            for series, asset_id in self._prefix_previous(prefix).items():
+                row = recurring_state.setdefault("progress", {}).setdefault(series, {"seen_asset_ids": []})
+                row["last_asset_id"] = asset_id
+                row["seen_asset_ids"] = sorted(set(row["seen_asset_ids"]) | {
+                    item.asset_id for item in prefix if item.is_program and item.asset_id is not None
+                    and self._prefix_previous([item]).get(series) == item.asset_id})
         seed = self._seed(channel_slug, schedule_date, reroll_token)
         rng = random.Random(seed)
         scoped_allocation: dict[str, object] = {}
@@ -4852,11 +5074,13 @@ class ScheduleBuilder:
             scoped_allocation=scoped_allocation,
             weekly_lineups=weekly_lineups,
             seasonal_state=projection_state,
+            prefix=prefix,
         )
-        timeline = self._insert_weekly_special_promos(
-            channel_slug, schedule_date, timeline
-        )
-        timeline = self._finish_iptv(channel_slug, timeline)
+        # Never rewrite promotions or handoff cards in the retained timeline.
+        tail = timeline[len(prefix):]
+        tail = self._insert_weekly_special_promos(channel_slug, schedule_date, tail)
+        tail = self._finish_iptv(channel_slug, tail)
+        timeline = [replace(item, sequence_position=index) for index, item in enumerate([*prefix, *tail])]
         if weekly_lineups is not None:
             weekly_lineups.state = weekly_before
             weekly_lineups.record(timeline)
@@ -4894,6 +5118,7 @@ class ScheduleBuilder:
         validation_status = "valid" if not errors else "invalid"
         detail = "No gaps or overlaps." if not errors else "; ".join(errors)
         now = utc_now()
+        lineup_fingerprint = self._configuration_fingerprint(channel_slug)
 
         try:
             self.connection.execute("BEGIN")
@@ -4901,17 +5126,19 @@ class ScheduleBuilder:
                 """
                 INSERT INTO schedule_generations(
                     channel_id, schedule_date, seed, configuration_fingerprint,
-                    status, validation_status, validation_detail, generated_at
-                ) VALUES (?, ?, ?, ?, 'building', ?, ?, ?)
+                    status, validation_status, validation_detail, generated_at,
+                    lineup_fingerprint
+                ) VALUES (?, ?, ?, ?, 'building', ?, ?, ?, ?)
                 """,
                 (
                     channel_id,
                     schedule_date.isoformat(),
                     seed,
-                    self._configuration_fingerprint(channel_slug),
+                    lineup_fingerprint,
                     validation_status,
                     detail,
                     now,
+                    lineup_fingerprint,
                 ),
             )
             generation_id = int(cursor.lastrowid)
@@ -5000,46 +5227,69 @@ class ScheduleBuilder:
             self._persist_announcement_opportunities(
                 generation_id, channel_id, channel_slug, now
             )
-            if errors:
-                self.connection.execute(
-                    "UPDATE schedule_generations SET status = 'rejected' WHERE id = ?",
-                    (generation_id,),
-                )
-            else:
-                self.connection.execute(
-                    """
-                    UPDATE schedule_generations SET status = 'superseded'
-                    WHERE channel_id = ? AND schedule_date = ? AND status = 'active'
-                    """,
-                    (channel_id, schedule_date.isoformat()),
-                )
-                self.connection.execute(
-                    """
-                    UPDATE schedule_generations
-                    SET status = 'active', activated_at = ?
-                    WHERE id = ?
-                    """,
-                    (now, generation_id),
-                )
-                if projection_state is not None:
-                    serialized_state = json.dumps(projection_state, sort_keys=True)
+            with activation_lock if activation_lock is not None else nullcontext():
+                if cancelled is not None and cancelled():
+                    raise ProcessCancelled("Schedule refresh deferred because maintenance stopped")
+                network = self._holiday_network_plan
+                if network:
+                    coordinator = HolidayNetworkPlanner(self)
+                    if coordinator._fingerprint(coordinator.occurrences(schedule_date), coordinator._participants(), force=True) != network["dependency_fingerprint"]:
+                        raise ProcessCancelled("Holiday inputs changed before activation; retry through readiness")
+                if errors:
                     self.connection.execute(
-                        """INSERT INTO recurring_lineup_snapshots(
-                               generation_id,channel_id,schedule_date,state_json,
-                               state_hash,input_state_hash,updated_at
-                           ) VALUES (?,?,?,?,?,?,?)""",
-                        (
-                            generation_id,
-                            channel_id,
-                            schedule_date.isoformat(),
-                            serialized_state,
-                            self._recurring_state_hash(projection_state),
-                            recurring_input_hash,
-                            now,
-                        ),
+                        "UPDATE schedule_generations SET status = 'rejected' WHERE id = ?",
+                        (generation_id,),
                     )
-            self.connection.commit()
+                else:
+                    self.connection.execute(
+                        """
+                        UPDATE schedule_generations SET status = 'superseded'
+                        WHERE channel_id = ? AND schedule_date = ? AND status = 'active'
+                        """,
+                        (channel_id, schedule_date.isoformat()),
+                    )
+                    self.connection.execute(
+                        """
+                        UPDATE schedule_generations
+                        SET status = 'active', activated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now, generation_id),
+                    )
+                    if projection_state is not None:
+                        serialized_state = json.dumps(projection_state, sort_keys=True)
+                        self.connection.execute(
+                            """INSERT INTO recurring_lineup_snapshots(
+                                   generation_id,channel_id,schedule_date,state_json,
+                                   state_hash,input_state_hash,updated_at
+                               ) VALUES (?,?,?,?,?,?,?)""",
+                            (
+                                generation_id,
+                                channel_id,
+                                schedule_date.isoformat(),
+                                serialized_state,
+                                self._recurring_state_hash(projection_state),
+                                recurring_input_hash,
+                                now,
+                            ),
+                        )
+                        active_holidays = {rule.slug for rule in self.rules.active_holidays(schedule_date)}
+                        for slug, saved in projection_state.get("holiday_lineups", {}).items():
+                            if slug not in active_holidays or not saved.get("network_reset_token"):
+                                continue
+                            progress_state = {key: saved[key] for key in
+                                ("progress", "history", "completed", "season_key", "network_revision", "network_reset_token", "network_rollout_start", "last_date")
+                                if key in saved}
+                            self.connection.execute(
+                                """INSERT INTO holiday_network_progress(channel_slug,holiday_slug,reset_token,schedule_date,state_json)
+                                   VALUES (?,?,?,?,?) ON CONFLICT(channel_slug,holiday_slug,reset_token,schedule_date)
+                                   DO UPDATE SET state_json=excluded.state_json""",
+                                (channel_slug,slug,saved["network_reset_token"],schedule_date.isoformat(),json.dumps(progress_state,sort_keys=True)),
+                            )
+                self.connection.commit()
             self._recurring_grid_cache.clear()
+            if not has_weekly:
+                HolidayNetworkPlanner(self).accept_schedule_writes()
         except Exception:
             self.connection.rollback()
             raise
@@ -5284,6 +5534,8 @@ class ScheduleBuilder:
         schedule_date: date,
         *,
         reroll_token: str,
+        cancelled: Callable[[], bool] | None = None,
+        activation_lock: AbstractContextManager[object] | None = None,
     ) -> tuple[GenerationResult, list[date], list[date]]:
         """Create a fresh lineup and propagate it through generated recurrence.
 
@@ -5300,6 +5552,7 @@ class ScheduleBuilder:
             channel_slug,
             schedule_date,
             reroll_token=token,
+            cancelled=cancelled, activation_lock=activation_lock,
         )
         preferences = self.schedule_preferences(channel_slug)
         if not preferences["recurring_enabled"]:
@@ -5324,7 +5577,7 @@ class ScheduleBuilder:
                 # Lineup snapshots flow across weekday/weekend classes. A
                 # locked date is therefore a boundary for every later class.
                 break
-            self.generate_day(channel_slug, future_date)
+            self.generate_day(channel_slug, future_date, cancelled=cancelled, activation_lock=activation_lock)
             regenerated.append(future_date)
         return result, regenerated, skipped_locked
 
@@ -5432,18 +5685,58 @@ class ScheduleBuilder:
             (channel_slug, schedule_date.isoformat()),
         ).fetchone()
 
+    def adopt_legacy_generations(self, channel_slug: str | None = None) -> None:
+        """Retain already-published lineups when removing analysis from their identity."""
+        rows = self.connection.execute(
+            """SELECT DISTINCT c.slug FROM schedule_generations sg
+               JOIN channels c ON c.id=sg.channel_id
+               WHERE sg.status='active' AND sg.locked=0
+                 AND sg.lineup_fingerprint IS NULL
+                 AND (? IS NULL OR c.slug=?)""",
+            (channel_slug, channel_slug),
+        ).fetchall()
+        if not rows:
+            return
+        baselines = [
+            (self._configuration_fingerprint(row["slug"]), row["slug"])
+            for row in rows
+        ]
+        with self.connection:
+            self.connection.executemany(
+                """UPDATE schedule_generations SET lineup_fingerprint=?
+                   WHERE channel_id=(SELECT id FROM channels WHERE slug=?)
+                     AND status='active' AND locked=0 AND lineup_fingerprint IS NULL""",
+                baselines,
+            )
+
     def generation_is_current(
         self,
         channel_slug: str,
         schedule_date: date,
+        *, cancelled: Callable[[], bool] | None = None,
     ) -> bool:
         active = self.active_generation(channel_slug, schedule_date)
         if active is None:
             return False
         if bool(active["locked"]):
             return True
-        if active["configuration_fingerprint"] != self._configuration_fingerprint(channel_slug):
-            if schedule_date <= datetime.now(self.timezone).date():
+        network = HolidayNetworkPlanner(self).prepare(
+            schedule_date, cancelled=cancelled or getattr(self, "_schedule_cancelled", None))
+        if network:
+            snapshot = self.connection.execute(
+                "SELECT state_json FROM recurring_lineup_snapshots WHERE generation_id=?", (active["id"],)).fetchone()
+            holidays = json.loads(snapshot[0]).get("holiday_lineups", {}) if snapshot else {}
+            if snapshot and json.loads(snapshot[0]).get("network_progress_input_hash") != self._holiday_progress_fingerprint(channel_slug,schedule_date):
+                return False
+            for rule in self.rules.active_holidays(schedule_date):
+                if rule.mode != "decorate" and channel_slug in network["calendars"]:
+                    if holidays.get(rule.slug, {}).get("network_plan_fingerprint") != network["fingerprint"]:
+                        return False
+        if active["lineup_fingerprint"] is None:
+            self.adopt_legacy_generations(channel_slug)
+            return True
+        if active["lineup_fingerprint"] != self._configuration_fingerprint(channel_slug):
+            if network is None and schedule_date <= datetime.now(self.timezone).date():
                 snapshot = self.connection.execute(
                     "SELECT state_json FROM recurring_lineup_snapshots WHERE generation_id=?", (active["id"],)).fetchone()
                 state = json.loads(snapshot["state_json"]) if snapshot else {}

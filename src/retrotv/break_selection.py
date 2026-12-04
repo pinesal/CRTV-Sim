@@ -2,6 +2,12 @@
 from bisect import bisect_right
 
 
+_CUE_PRIORITY = (
+    'manual', 'silent_fade', 'fade', 'scene', 'still_card',
+    'quiet_pause', 'scene_fallback', 'midpoint',
+)
+
+
 def match_manual(targets, overrides):
     """Minimum-distance monotone matching; timestamps are never changed."""
     manual = sorted(overrides.values())
@@ -26,7 +32,7 @@ def select_breaks(targets, candidates, overrides, minimum_ms, window_ms, allow_f
     """Dynamic programming over target number and last selected source time."""
     # Objective: fill opportunities, preserve cue hierarchy, corroboration,
     # proximity, measured quality, then earlier timestamps. No greedy choices.
-    zero = (0,) * 10
+    zero = (0,) * (len(_CUE_PRIORITY) + 5)
     states = {-minimum_ms: (zero, ())}
     all_options = []
     anchor_points = list(overrides.values())
@@ -78,13 +84,12 @@ def select_breaks(targets, candidates, overrides, minimum_ms, window_ms, allow_f
                 continue
             score, path = best[before]
             method, signals = item['method'], item['signals']
-            tier = {'manual': 0, 'fade': 0, 'scene': 0, 'still_card': 1,
-                    'quiet_pause': 2, 'scene_fallback': 3, 'midpoint': 4}[method]
+            cue_type = 'silent_fade' if method == 'fade' and signals.get('silence') else method
             quality = (int(signals.get('strict_black', False)) * 2000
                        + min(1500, round(signals.get('black_duration', 0) * 1000))
                        + signals.get('silence_duration_ms', 0)
                        + round(signals.get('scene_score', 0) * 1000))
-            increment = (1, *(int(tier == n) for n in range(5)),
+            increment = (1, *(int(cue_type == cue) for cue in _CUE_PRIORITY),
                          2 * int(bool(signals.get('chapter_supported'))) + int(bool(signals.get('silence'))),
                          -abs(point - intended), quality, -point)
             value = (tuple(a + b for a, b in zip(score, increment)), path + (item,))
