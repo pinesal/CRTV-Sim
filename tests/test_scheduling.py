@@ -1771,7 +1771,7 @@ class SchedulingTests(unittest.TestCase):
             first_package[graphic_index]["starts_at"],
         )
 
-    def test_large_gap_gets_best_fit_overflow_commercials_before_graphic(self):
+    def test_large_gap_fills_around_varied_anchor_without_overrun(self):
         self.config.data["scheduling"]["gap_fill_commercials_max"] = 3
         builder = ScheduleBuilder(self.connection, self.config)
         pool = [
@@ -1796,7 +1796,9 @@ class SchedulingTests(unittest.TestCase):
         )
         total = sum(item.duration_ms for item in selected)
         self.assertLessEqual(total, 152_000)
-        self.assertLessEqual(162_000 - total, 20_000)
+        # The selected anchor stays even if replacing it could shave a few
+        # more seconds. Completion still uses most of this available budget.
+        self.assertGreaterEqual(total, 0.9 * 152_000)
         self.assertLessEqual(len(selected), 3)
 
     def test_three_seven_minute_episodes_fill_programming_target(self):

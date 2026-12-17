@@ -65,6 +65,7 @@ class DatabaseTests(unittest.TestCase):
                         "041_schedule_lineup_fingerprint.sql",
                         "042_undated_internet_media.sql",
                         "043_holiday_network_plans.sql",
+                        "044_advertising_variety.sql",
                     ],
                 )
                 self.assertEqual(

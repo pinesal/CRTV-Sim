@@ -1,4 +1,5 @@
 """Seasonal overlays must fulfil holiday assignments without damaging base state."""
+import hashlib
 import json
 import unittest
 from datetime import date, datetime, timedelta
@@ -451,19 +452,27 @@ class HolidayRecurringTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'locked'):
             builder.generate_day('fox',date(2026,10,1))
 
-    def test_gap_before_reserved_holiday_slot_fills_without_program_block(self):
+    def prepare_reserved_holiday_gap(self, *, slot=390, movie=False):
         self.setup_lineup()
+        if slot == 750:
+            self.config.data['scheduling']['dayparts'] = [
+                {'slug': 'morning', 'start': '12:00', 'end': '16:00', 'boundary_policy': 'must_fit'},
+                {'slug': 'night', 'start': '16:00', 'end': '12:00', 'boundary_policy': 'must_fit'},
+            ]
         self.holiday_window('10-01', '10-02')
-        self.holiday()
+        if movie:
+            self.holiday(episodes=1, duration=5860.2, media_type='movie')
+        else:
+            self.holiday()
         _, state = self.generate(date(2026, 10, 1))
-        state['holiday_lineups']['halloween']['slots']['daily:morning'] = {'390': 'Holiday 0'}
+        state['holiday_lineups']['halloween']['slots']['daily:morning'] = {str(slot): 'Holiday 0'}
         # Dated calendars, rather than the old sparse weekly template, now
         # own flexible holiday times. Pin an established compatible opening.
         raw_plan = self.connection.execute('SELECT plan_key,plan_json FROM holiday_network_plans').fetchone()
         plan = json.loads(raw_plan['plan_json'])
         for entry in plan['calendars']['fox']['halloween']['calendar']['Holiday 0']:
             if entry.get('target_date', '') >= '2026-10-02':
-                entry.update(target_date='2026-10-02', slot=390)
+                entry.update(target_date='2026-10-02', slot=slot)
         state['holiday_lineups']['halloween']['calendar'] = plan['calendars']['fox']['halloween']['calendar']
         self.connection.execute('UPDATE holiday_network_plans SET plan_json=? WHERE plan_key=?',
                                 (json.dumps(plan), raw_plan['plan_key']))
@@ -472,6 +481,10 @@ class HolidayRecurringTests(unittest.TestCase):
             (json.dumps(state),))
         self.connection.execute('UPDATE asset_media_info SET duration_seconds=? WHERE asset_id<1000', (40 * 60,))
         self.connection.commit()
+        return state
+
+    def test_gap_before_reserved_holiday_slot_fills_without_program_block(self):
+        self.prepare_reserved_holiday_gap()
         rows, _ = self.generate(date(2026, 10, 2))
         holiday = next(row for row in rows if row['asset_id'] >= 1000)
         self.assertEqual(holiday['starts_at'][11:16], '06:30')
@@ -482,6 +495,83 @@ class HolidayRecurringTests(unittest.TestCase):
         self.assertIn(gap['entry_type'], ('continuity', 'graphic_interstitial'))
         self.assertIsNone(gap['programming_block_id'])
         self.assertEqual(gap['ends_at'][11:16], '06:30')
+
+    def test_shared_media_fills_noon_wait_before_reserved_holiday_movie(self):
+        before = self.prepare_reserved_holiday_gap(slot=750, movie=True)
+        self.add_asset(2000, media_type='commercial', daypart='all-day',
+                       duration=30, channel=None)
+        self.add_asset(2001, media_type='filler', daypart='all-day',
+                       duration=1770, channel=None)
+        # These tempting out-of-scope files must never enter the noon wait.
+        self.add_asset(2002, media_type='filler', daypart='night',
+                       duration=1770, channel=None)
+        self.add_asset(2003, media_type='filler', daypart='all-day',
+                       duration=1770, channel='other-channel')
+        programs, state = self.generate(date(2026, 10, 2))
+        builder = ScheduleBuilder(self.connection, self.config)
+        active = builder.active_generation('fox', date(2026, 10, 2))
+        entries = builder.entries(active['id'])
+        gap = [row for row in entries
+               if '2026-10-02T12:00' <= row['starts_at'] < '2026-10-02T12:30']
+        self.assertEqual([row['asset_id'] for row in gap], [2000, 2001])
+        self.assertEqual(gap[0]['starts_at'][11:19], '12:00:00')
+        self.assertEqual(gap[-1]['ends_at'][11:19], '12:30:00')
+        self.assertTrue(all(not row['is_program'] and row['programming_block_id'] is None
+                            for row in gap))
+        movie = next(row for row in programs if row['asset_id'] == 1000)
+        self.assertEqual(movie['starts_at'][11:19], '12:30:00')
+        self.assertEqual(state['slots'], before['slots'])
+        for series in before['progress']:
+            if not any(row['series_title'] == series for row in programs):
+                self.assertEqual(state['progress'][series], before['progress'][series])
+        self.assertEqual(state['holiday_lineups']['halloween']['progress']['Holiday 0']['seen_asset_ids'], [1000])
+        self.assertEqual(sum(row['entry_type'] == 'announcement_opportunity'
+                             and '2026-10-02T12:00' <= row['starts_at'] < '2026-10-02T12:31'
+                             for row in entries), 0)
+
+    def test_channel_supporting_media_fills_wait_without_consuming_program_progress(self):
+        before = self.prepare_reserved_holiday_gap()
+        self.add_asset(2000, media_type='commercial', daypart='daytime', duration=30)
+        # The scanner expands broad scopes into exact eligibility rows.
+        self.connection.execute("UPDATE asset_eligibility SET daypart_slug='morning' WHERE asset_id=2000")
+        self.connection.commit()
+        self.add_asset(2001, media_type='filler', daypart='morning', duration=1770)
+        programs, state = self.generate(date(2026, 10, 2))
+        gap = self.connection.execute('''SELECT se.asset_id,se.is_program,se.programming_block_id
+            FROM schedule_entries se JOIN schedule_generations sg ON sg.id=se.generation_id
+            WHERE sg.schedule_date='2026-10-02' AND sg.status='active'
+              AND se.starts_at >= '2026-10-02T06:00' AND se.starts_at < '2026-10-02T06:30'
+            ORDER BY se.sequence_position''').fetchall()
+        self.assertEqual([row['asset_id'] for row in gap], [2000, 2001])
+        self.assertTrue(all(not row['is_program'] and row['programming_block_id'] is None for row in gap))
+        self.assertEqual(next(row for row in programs if row['series_title'] == 'Holiday 0')['starts_at'][11:19], '06:30:00')
+        self.assertEqual(state['slots'], before['slots'])
+
+    def test_gap_policy_upgrade_invalidates_unlocked_schedule_without_resetting_season(self):
+        self.prepare_reserved_holiday_gap()
+        self.generate(date(2026, 10, 2))
+        builder = ScheduleBuilder(self.connection, self.config)
+        active = builder.active_generation('fox', date(2026, 10, 2))
+        season = self.connection.execute('SELECT plan_json FROM holiday_network_plans').fetchone()[0]
+        snapshot = self.connection.execute('SELECT state_json FROM recurring_lineup_snapshots WHERE generation_id=?',
+                                           (active['id'],)).fetchone()[0]
+        real_sha256 = hashlib.sha256
+        with patch('retrotv.scheduling.hashlib.sha256', wraps=real_sha256) as hashed:
+            current = builder._configuration_fingerprint('fox')
+        payload = json.loads(hashed.call_args.args[0])
+        self.assertEqual(payload.pop('reserved_gap_fill_revision'), 1)
+        legacy = real_sha256(json.dumps(payload, sort_keys=True).encode('utf-8')).hexdigest()
+        self.assertNotEqual(current, legacy)
+        self.connection.execute('UPDATE schedule_generations SET lineup_fingerprint=? WHERE id=?',
+                                (legacy, active['id']))
+        self.connection.commit()
+        self.assertFalse(builder.generation_is_current('fox', date(2026, 10, 2)))
+        self.connection.execute('UPDATE schedule_generations SET locked=1 WHERE id=?', (active['id'],))
+        self.connection.commit()
+        self.assertTrue(builder.generation_is_current('fox', date(2026, 10, 2)))
+        self.assertEqual(self.connection.execute('SELECT plan_json FROM holiday_network_plans').fetchone()[0], season)
+        self.assertEqual(self.connection.execute('SELECT state_json FROM recurring_lineup_snapshots WHERE generation_id=?',
+                                                 (active['id'],)).fetchone()[0], snapshot)
 
     def test_short_episodes_share_one_holiday_assignment(self):
         self.setup_lineup()

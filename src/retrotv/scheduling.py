@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from retrotv.advertising import ADVERTISING_REVISION, AdvertisingUsage, commercial_pack
 from retrotv.config import AppConfig
 from retrotv.db import utc_now
 from retrotv.iptv import IPTVService
@@ -703,6 +704,8 @@ class ScheduleBuilder:
             "version": self.schedule_version,
             "promo_pool_revision": 2,
             "shared_holiday_episode_revision": 1,
+            "reserved_gap_fill_revision": 1,
+            "advertising_selection_revision": ADVERTISING_REVISION,
             "weekly_lineup_revision": 1,
             "holiday_pacing_revision": PACING_REVISION,
             "weekly_modes": [(window.slug, window.schedule_mode) for window in self.rules.windows
@@ -2873,11 +2876,25 @@ class ScheduleBuilder:
         """Return a commercial midroll, preferably bookended by bumpers."""
         if not self.midroll_enabled or not commercials:
             return []
-        shortest_commercial_ms = min(item.duration_ms for item in commercials)
+        remaining_holiday_slots = holiday_commercial_max
+        if remaining_holiday_slots is not None:
+            already_reserved_holidays = {
+                item.asset_id for item in commercials
+                if item.collection_type == "holiday" and item.asset_id in reserved_ids
+            }
+            remaining_holiday_slots = max(0, remaining_holiday_slots - len(already_reserved_holidays))
+        anchors = self._gap_commercial_pack(
+            commercials, rng, cursor, last_used, budget_ms, 0,
+            remaining_holiday_slots, max_items=min(1, self.commercial_max),
+            reserved_ids=reserved_ids,
+        )
+        if not anchors:
+            return []
+        anchor = anchors[0]
         all_fitting_bumpers = [
             item for item in bumpers
             if item.media_type == "bumper"
-            and item.duration_ms + shortest_commercial_ms <= budget_ms
+            and item.duration_ms + anchor.duration_ms <= budget_ms
         ]
         out_bumper: Candidate | None = None
         in_bumper: Candidate | None = None
@@ -2915,27 +2932,10 @@ class ScheduleBuilder:
         )
 
         def choose_commercials(available_ms: int) -> list[Candidate]:
-            remaining_holiday_slots = holiday_commercial_max
-            if remaining_holiday_slots is not None:
-                already_reserved_holidays = {
-                    item.asset_id
-                    for item in commercials
-                    if item.collection_type == "holiday"
-                    and item.asset_id in reserved_ids
-                }
-                remaining_holiday_slots = max(
-                    0, remaining_holiday_slots - len(already_reserved_holidays)
-                )
             return self._gap_commercial_pack(
-                commercials,
-                rng,
-                cursor,
-                last_used,
-                available_ms,
-                0,
-                remaining_holiday_slots,
-                max_items=self.commercial_max,
-                reserved_ids=reserved_ids,
+                commercials, rng, cursor, last_used, available_ms, 0,
+                remaining_holiday_slots, max_items=self.commercial_max,
+                reserved_ids=reserved_ids, anchor=anchor,
             )
 
         # A short act-break budget may fit one bookend or just commercials.
@@ -3011,6 +3011,8 @@ class ScheduleBuilder:
         cursor: datetime,
         last_used: dict[int, datetime],
         cooldown_seconds: int,
+        *,
+        advertising_usage: AdvertisingUsage | None = None,
     ) -> Candidate | None:
         if not pool:
             return None
@@ -3030,7 +3032,11 @@ class ScheduleBuilder:
         choices = eligible or [item for item in pool if item.media_type != "promo"]
         if not choices:
             return None
-        return rng.choices(choices, weights=[item.weight for item in choices], k=1)[0]
+        return rng.choices(choices, weights=[
+            advertising_usage.weight(item)
+            if advertising_usage is not None and item.media_type == "promo" else item.weight
+            for item in choices
+        ], k=1)[0]
 
     def _pick_bumper(
         self,
@@ -3088,81 +3094,16 @@ class ScheduleBuilder:
         *,
         max_items: int | None = None,
         reserved_ids: set[int] | None = None,
+        anchor: Candidate | None = None,
     ) -> list[Candidate]:
-        """Choose a bounded best-fit pod without overrunning its time budget."""
+        """Choose varied, whole commercials within the exact time budget."""
         maximum = self.gap_fill_commercial_max if max_items is None else max(0, max_items)
-        budget_seconds = max(0, (remaining_ms - reserve_ms) // 1000)
-        if budget_seconds <= 0 or maximum <= 0:
-            return []
-        fitting = [
-            item for item in pool
-            if math.ceil(item.duration_ms / 1000) <= budget_seconds
-            and (holiday_slots is None or item.collection_type != "holiday" or holiday_slots > 0)
-        ]
-        if not fitting:
-            return []
-        if reserved_ids:
-            fresh = [item for item in fitting if item.asset_id not in reserved_ids]
-            # Prefer a fresh spot, but allow a small library to reuse one in a
-            # later break rather than removing the break entirely.
-            if fresh:
-                fitting = fresh
-        cooled = [
-            item for item in fitting
-            if item.asset_id not in last_used
-            or (cursor - last_used[item.asset_id]).total_seconds()
-            >= (
-                item.cooldown_seconds
-                if item.cooldown_seconds is not None
-                else self.commercial_cooldown
-            )
-        ]
-        # Prefer cooldown-eligible spots, but an otherwise empty break may
-        # reuse a spot from a small library rather than dropping the pod.
-        available = cooled or fitting
-
-        # One representative per rounded duration keeps the bounded subset-sum
-        # search fast even with thousands of commercials while retaining the
-        # normal weighted randomness among equivalent choices.
-        by_duration: dict[int, list[Candidate]] = {}
-        for item in available:
-            by_duration.setdefault(math.ceil(item.duration_ms / 1000), []).append(item)
-        candidates: list[Candidate] = []
-        for _duration, items in sorted(by_duration.items()):
-            remaining = list(items)
-            for _ in range(min(maximum, len(remaining))):
-                chosen = rng.choices(
-                    remaining,
-                    weights=[item.weight for item in remaining],
-                    k=1,
-                )[0]
-                candidates.append(chosen)
-                remaining.remove(chosen)
-        states: list[dict[tuple[int, int], list[Candidate]]] = [
-            {} for _ in range(maximum + 1)
-        ]
-        states[0][(0, 0)] = []
-        for candidate in candidates:
-            seconds = math.ceil(candidate.duration_ms / 1000)
-            holiday = int(candidate.collection_type == "holiday")
-            for count in range(maximum, 0, -1):
-                for (total, holiday_count), selected in list(states[count - 1].items()):
-                    proposed_total = total + seconds
-                    proposed_holidays = holiday_count + holiday
-                    if proposed_total > budget_seconds:
-                        continue
-                    if holiday_slots is not None and proposed_holidays > holiday_slots:
-                        continue
-                    key = (proposed_total, proposed_holidays)
-                    states[count].setdefault(key, [*selected, candidate])
-        choices = [
-            (total, count, selected)
-            for count, state in enumerate(states[1:], start=1)
-            for (total, _holiday_count), selected in state.items()
-        ]
-        if not choices:
-            return []
-        return max(choices, key=lambda item: (item[0], item[1]))[2]
+        return commercial_pack(
+            pool, rng, cursor, last_used, max(0, remaining_ms - reserve_ms),
+            maximum, holiday_slots, self.commercial_cooldown,
+            reserved_ids=reserved_ids, usage=getattr(self, "_ad_usage", None),
+            preferred_minimum=getattr(self, "commercial_min", 1), anchor=anchor,
+        )
 
     def _append_asset(
         self,
@@ -3242,6 +3183,9 @@ class ScheduleBuilder:
                 programming_block_id,
             )
         )
+        usage = getattr(self, "_ad_usage", None)
+        if usage is not None and not is_program and candidate.media_type in {"commercial", "promo"}:
+            usage.record(candidate.asset_id, daypart_slug, ends_at)
         return ends_at
 
     def _append_announcement(
@@ -3336,6 +3280,116 @@ class ScheduleBuilder:
             )
         )
         return ends, cursor
+
+    def _fill_supporting_gap(
+        self,
+        items: list[TimelineItem],
+        channel_slug: str,
+        cursor: datetime,
+        boundary: datetime,
+        daypart_slug: str,
+        context: RuleContext,
+        commercials: list[Candidate],
+        filler: list[Candidate],
+        holiday_commercial_max: int | None,
+        last_used: dict[int, datetime],
+        last_graphic_at: datetime | None,
+        rng: random.Random,
+    ) -> tuple[datetime, datetime | None]:
+        """Fill a non-program gap without overrunning its reserved boundary.
+
+        Use the same capped pod, explicit filler, station graphic and final
+        continuity policy for daypart tails and waits before holiday programs.
+        Supporting entries must not consume a program block or advance series.
+        """
+        remainder_holiday_commercials = 0
+        remainder_pack = self._gap_commercial_pack(
+            commercials,
+            rng,
+            cursor,
+            last_used,
+            round((boundary - cursor).total_seconds() * 1000),
+            0,
+            holiday_commercial_max,
+            max_items=self.commercial_max,
+        )
+        for selected in remainder_pack:
+            cursor = self._append_asset(
+                items,
+                selected,
+                cursor,
+                daypart_slug,
+                None,
+                is_program=False,
+                context=context,
+            )
+            last_used[selected.asset_id] = cursor
+            if selected.collection_type == "holiday":
+                remainder_holiday_commercials += 1
+
+        short_pool = filler
+        while cursor < boundary and short_pool:
+            remaining_ms = round((boundary - cursor).total_seconds() * 1000)
+            fitting = [
+                item for item in short_pool if item.duration_ms <= remaining_ms
+                and (
+                    item.media_type != "promo"
+                    or item.collection_type != "holiday"
+                    or holiday_commercial_max is None
+                    or remainder_holiday_commercials < holiday_commercial_max
+                )
+            ]
+            if not fitting:
+                break
+            selected = self._pick_interstitial(
+                fitting, rng, cursor, last_used, self.bumper_cooldown,
+                advertising_usage=getattr(self, "_ad_usage", None),
+            )
+            if selected is None:
+                break
+            cursor = self._append_asset(
+                items,
+                selected,
+                cursor,
+                daypart_slug,
+                None,
+                is_program=False,
+                context=context,
+            )
+            last_used[selected.asset_id] = cursor
+            if selected.media_type == "promo" and selected.collection_type == "holiday":
+                remainder_holiday_commercials += 1
+        cursor, last_graphic_at = self._append_graphic_if_fit(
+            items, channel_slug, cursor, boundary, daypart_slug, context,
+            last_graphic_at, rng, programming_block_id=None,
+        )
+        if cursor < boundary:
+            cursor, last_graphic_at = self._append_graphic_if_fit(
+                items, channel_slug, cursor, boundary, daypart_slug,
+                context, last_graphic_at, rng, programming_block_id=None,
+                ignore_cooldown=True,
+            )
+        if cursor < boundary:
+            items.append(
+                TimelineItem(
+                    None,
+                    cursor,
+                    boundary,
+                    None,
+                    None,
+                    "continuity",
+                    "CRTV Sim Continuity",
+                    daypart_slug,
+                    None,
+                    len(items),
+                    False,
+                    context.owner_slug,
+                    context.guide_label,
+                    json.dumps(context.explanation(), sort_keys=True),
+                )
+            )
+            cursor = boundary
+        return cursor, last_graphic_at
 
     @staticmethod
     def _link_announcement_blocks(items: list[TimelineItem]) -> list[TimelineItem]:
@@ -3879,7 +3933,13 @@ class ScheduleBuilder:
         previous.update(self._prefix_previous(prefix))
         state: dict[str, tuple[dict[str, list[Candidate]], dict[str, int], list[str], int]] = {}
         used_programs: set[int] = set()
-        last_used: dict[int, datetime] = {}
+        usage = getattr(self, "_ad_usage", None)
+        last_used: dict[int, datetime] = dict(usage.last_used) if usage else {}
+        if usage:
+            for item in prefix:
+                if item.asset_id is not None and not item.is_program and item.entry_type in {"commercial", "promo"}:
+                    usage.record(item.asset_id, item.daypart_slug, item.ends_at)
+                    last_used[item.asset_id] = item.ends_at
         group_number = max((item.sequence_group or 0 for item in items), default=0)
         programming_block_number = max((item.programming_block_id or 0 for item in items), default=0)
         pending_announcement = False
@@ -4005,6 +4065,8 @@ class ScheduleBuilder:
             if carried_cursor >= segment.ends_at:
                 continue
             effective_start = max(segment.starts_at, carried_cursor)
+            if usage:
+                usage.daypart = segment.slug
             context = self.rules.context(channel_slug, effective_start)
             programs, bumpers, commercials, filler, holiday_commercial_max = (
                 self._pools_for_context(channel_slug, segment.slug, context)
@@ -4030,6 +4092,9 @@ class ScheduleBuilder:
 
             while cursor < segment.ends_at:
                 opening_announcement_start: datetime | None = None
+                cancelled = getattr(self, "_schedule_cancelled", None)
+                if cancelled is not None and cancelled():
+                    raise ProcessCancelled("Schedule refresh deferred because maintenance stopped")
                 if pending_announcement:
                     opportunity_seconds = int(
                         self.config.data.get("announcements", {}).get(
@@ -4218,17 +4283,11 @@ class ScheduleBuilder:
                 if program is None:
                     if selection_budget < remaining_ms:
                         gap_end = cursor + timedelta(milliseconds=selection_budget)
-                        cursor, last_graphic_at = self._append_graphic_if_fit(
-                            items, channel_slug, cursor, gap_end, segment.slug, context,
-                            last_graphic_at, rng, programming_block_id=None,
-                            ignore_cooldown=True)
-                        if cursor < gap_end:
-                            items.append(TimelineItem(
-                                None, cursor, gap_end, None, None, "continuity",
-                                "CRTV Sim Continuity", segment.slug, None, len(items),
-                                False, context.owner_slug, context.guide_label,
-                                json.dumps(context.explanation(), sort_keys=True)))
-                        cursor = gap_end
+                        cursor, last_graphic_at = self._fill_supporting_gap(
+                            items, channel_slug, cursor, gap_end, segment.slug,
+                            context, commercials, filler, holiday_commercial_max,
+                            last_used, last_graphic_at, rng,
+                        )
                         continue
                     break
                 rotation_index = next_rotation
@@ -4340,7 +4399,10 @@ class ScheduleBuilder:
                             next_midroll_budget(),
                             holiday_commercial_max,
                             rng,
-                            cursor,
+                            cursor + timedelta(milliseconds=(
+                                sum(p.duration_ms for p in package_programs[:index])
+                                + proposed_offset + sum(p.duration_ms for p in midroll_items)
+                                + (opening_bumper.duration_ms if opening_bumper else 0))),
                             last_used,
                             reserved_ids,
                             selected_program.series,
@@ -4372,7 +4434,10 @@ class ScheduleBuilder:
                             next_midroll_budget(),
                             holiday_commercial_max,
                             rng,
-                            cursor,
+                            cursor + timedelta(milliseconds=(
+                                sum(p.duration_ms for p in package_programs[:index + 1])
+                                + sum(p.duration_ms for p in midroll_items)
+                                + (opening_bumper.duration_ms if opening_bumper else 0))),
                             last_used,
                             reserved_ids,
                             package_programs[index].series,
@@ -4554,6 +4619,7 @@ class ScheduleBuilder:
                         cursor,
                         last_used,
                         self.bumper_cooldown,
+                        advertising_usage=getattr(self, "_ad_usage", None),
                     )
                     if selected is None:
                         break
@@ -4653,99 +4719,11 @@ class ScheduleBuilder:
                 cursor = package_end
 
             state[state_key] = (groups, pointers, rotation, rotation_index)
-            # A daypart-closing remainder may use a bounded commercial pod,
-            # but never loose bumpers. Future generated information screens
-            # belong between explicit filler and plain continuity.
-            remainder_commercials = 0
-            remainder_holiday_commercials = 0
-            remainder_selected_ids: set[int] = set()
-            remainder_pack = self._gap_commercial_pack(
-                commercials,
-                rng,
-                cursor,
-                last_used,
-                round((segment.ends_at - cursor).total_seconds() * 1000),
-                0,
-                holiday_commercial_max,
-                max_items=self.commercial_max,
+            cursor, last_graphic_at = self._fill_supporting_gap(
+                items, channel_slug, cursor, segment.ends_at, segment.slug,
+                context, commercials, filler, holiday_commercial_max, last_used,
+                last_graphic_at, rng,
             )
-            for selected in remainder_pack:
-                cursor = self._append_asset(
-                    items,
-                    selected,
-                    cursor,
-                    segment.slug,
-                    None,
-                    is_program=False,
-                    context=context,
-                )
-                last_used[selected.asset_id] = cursor
-                remainder_selected_ids.add(selected.asset_id)
-                remainder_commercials += 1
-                if selected.collection_type == "holiday":
-                    remainder_holiday_commercials += 1
-
-            short_pool = filler
-            while cursor < segment.ends_at and short_pool:
-                remaining_ms = round((segment.ends_at - cursor).total_seconds() * 1000)
-                fitting = [
-                    item for item in short_pool if item.duration_ms <= remaining_ms
-                    and (
-                        item.media_type != "promo"
-                        or item.collection_type != "holiday"
-                        or holiday_commercial_max is None
-                        or remainder_holiday_commercials < holiday_commercial_max
-                    )
-                ]
-                if not fitting:
-                    break
-                selected = self._pick_interstitial(
-                    fitting, rng, cursor, last_used, self.bumper_cooldown
-                )
-                if selected is None:
-                    break
-                cursor = self._append_asset(
-                    items,
-                    selected,
-                    cursor,
-                    segment.slug,
-                    None,
-                    is_program=False,
-                    context=context,
-                )
-                last_used[selected.asset_id] = cursor
-                if selected.media_type == "promo" and selected.collection_type == "holiday":
-                    remainder_holiday_commercials += 1
-            cursor, last_graphic_at = self._append_graphic_if_fit(
-                items, channel_slug, cursor, segment.ends_at, segment.slug, context,
-                last_graphic_at, rng, programming_block_id=None,
-            )
-            if cursor < segment.ends_at:
-                cursor, last_graphic_at = self._append_graphic_if_fit(
-                    items, channel_slug, cursor, segment.ends_at, segment.slug,
-                    context, last_graphic_at, rng, programming_block_id=None,
-                    ignore_cooldown=True,
-                )
-            if cursor < segment.ends_at:
-                items.append(
-                    TimelineItem(
-                        None,
-                        cursor,
-                        segment.ends_at,
-                        None,
-                        None,
-                        "continuity",
-                        "CRTV Sim Continuity",
-                        segment.slug,
-                        None,
-                        len(items),
-                        False,
-                        context.owner_slug,
-                        context.guide_label,
-                        json.dumps(context.explanation(), sort_keys=True),
-                    )
-                )
-                cursor = segment.ends_at
             carried_cursor = cursor
         if pending_announcement and items and items[-1].ends_at == day_end:
             duration = timedelta(
@@ -4980,6 +4958,7 @@ class ScheduleBuilder:
                 )
             finally:
                 self._schedule_cancelled = None
+                self._ad_usage = None
                 self._holiday_network_plan = None
 
     def _generate_day(
@@ -5060,6 +5039,7 @@ class ScheduleBuilder:
                     and self._prefix_previous([item]).get(series) == item.asset_id})
         seed = self._seed(channel_slug, schedule_date, reroll_token)
         rng = random.Random(seed)
+        self._ad_usage = AdvertisingUsage(self.connection, channel_id, schedule_date)
         scoped_allocation: dict[str, object] = {}
         live_progress = (json.loads(json.dumps(recurring_state.get('progress',{})))
                          if recurring_state is not None and IPTVService(self.connection,self.config).fingerprint(channel_slug) else None)
@@ -5142,6 +5122,10 @@ class ScheduleBuilder:
                 ),
             )
             generation_id = int(cursor.lastrowid)
+            self.connection.execute(
+                "UPDATE schedule_generations SET advertising_input_fingerprint=? WHERE id=?",
+                (self._ad_usage.input_fingerprint, generation_id),
+            )
             self.connection.executemany(
                 """
                 INSERT INTO schedule_entries(
@@ -5256,6 +5240,7 @@ class ScheduleBuilder:
                         """,
                         (now, generation_id),
                     )
+                    self._ad_usage.publish(generation_id)
                     if projection_state is not None:
                         serialized_state = json.dumps(projection_state, sort_keys=True)
                         self.connection.execute(
@@ -5750,6 +5735,10 @@ class ScheduleBuilder:
                                 or saved.get("pacing", {}).get("start") != start.isoformat()
                                 or saved.get("pacing", {}).get("end") != end.isoformat()):
                             return True
+            return False
+        if active["advertising_input_fingerprint"] != AdvertisingUsage(
+            self.connection, int(active["channel_id"]), schedule_date
+        ).input_fingerprint:
             return False
         preferences = self.schedule_preferences(channel_slug)
         if (not preferences["recurring_enabled"] or preferences["presentation_format"] == "content_only") and not any(

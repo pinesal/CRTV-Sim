@@ -374,6 +374,16 @@ once in that package. A small library or a next episode that cannot fit can
 still leave room for commercials and filler. Holiday pacing keeps its separate
 seasonal restrictions.
 
+### Commercial variety
+
+Commercial breaks draw from the full eligible pool, including longer spots that
+fit a break on their own. CRTV Sim favors less-used clips using the previous
+seven days of each channel and daypart, so returning the next night should give
+you more variety. Shadows count as the same video. The preferred minimum number
+of commercials is a soft preference; the maximum and available break time still
+apply. Holiday weights and limits continue to work without a frequency ramp.
+These choices follow the schedule whether or not you watch, and survive restarts.
+
 ### Holiday buildup
 
 For ordinary scheduled channels, holiday **Boost** and **Replace** plan episodes,

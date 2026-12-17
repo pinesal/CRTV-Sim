@@ -9,6 +9,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from retrotv.database_backup import DatabaseBackupService
+from retrotv.advertising import prune_advertising_usage
 from retrotv.db import utc_now
 
 
@@ -111,6 +112,7 @@ class DatabaseHousekeepingService:
 
         self.connection.execute("BEGIN IMMEDIATE")
         try:
+            prune_advertising_usage(self.connection, current.date())
             self._checkpoint_schedule_history(schedule_date)
 
             generation_ids = [

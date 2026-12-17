@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.9.62 — 2026-12-17
+
+- Improve commercial variety across days, giving eligible commercials of all
+  lengths a fair chance to fill available pods.
+- Fill waiting time before reserved holiday programs with eligible commercials
+  and filler before falling back to graphics or continuity.
+
 ## 0.9.61 — 2026-12-04
 
 - Give scheduled channels distinct, coordinated holiday calendars for the full

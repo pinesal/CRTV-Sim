@@ -534,9 +534,34 @@ large gap remains after the normal capped pod, one additional best-fit pod of up
 to `gap_fill_commercials_max` commercials is allowed before the final station
 graphic. Only an otherwise unfillable residue becomes `CRTV Sim Continuity`.
 At a daypart boundary, a bounded pod of fitting commercials is also eligible,
-followed by explicit filler and then continuity. Loose bumpers are never used
+followed by explicit filler, a station graphic, and then continuity. Waiting
+time before a reserved holiday program uses the same sequence, including
+eligible shared media, without moving the reserved start time or advancing
+episode progress. Continuity is used only when the permitted media and station
+graphic cannot fill the remainder. Loose bumpers are never used
 for this purpose. A future generated information-screen tier is reserved between
 explicit filler and plain continuity.
+
+Commercial selection gives every eligible clip that fits the pod a chance,
+including a single long commercial. It first chooses a clip using the configured
+weights and recent usage, then fits other commercials around that choice. It
+does not prefer short clips or the maximum possible number of commercials.
+The preferred minimum is soft; the maximum count and available advertising time
+remain hard limits. Optional bookend bumpers use remaining space rather than
+excluding a pod-length commercial. Clips are played whole, and a less tightly
+packed selection can leave time for the existing filler and graphics handling.
+
+Variety considers the preceding seven calendar days and the schedule being
+constructed. Recent usage is tracked separately for each channel and daypart;
+shadow placements share their target video's identity. Repetition on the previous
+day receives an extra penalty, while holiday weights and holiday-ad caps still
+apply. Cooldowns use the channel's actual scheduled times across dayparts and
+can relax when no fitting alternative remains. This is a preference for variety,
+not a requirement to air every clip before any can repeat. Viewing is optional.
+A compact ledger follows published schedules, survives detailed-history cleanup,
+and is replaced when a schedule is replaced; failed builds and discarded rerolls
+do not accumulate uses. The upgrade applies through normal stopped-TV readiness
+without resetting program progression or changing locked or historical schedules.
 
 Files in `promos` participate in both commercial pods and leftover filler gaps.
 They count toward a commercial pod's item limit when used there and must fit
